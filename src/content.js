@@ -131,7 +131,7 @@
     const key = username + '\u0000' + pw.value;
     if (key === lastSent) return;
     lastSent = key;
-    postNow({ t: 'login_save', origin: location.origin, username, password: pw.value });
+    postNow({ t: 'login_save', origin: location.origin, username, password: pw.value, n: window.__ferroxN || '' });
   };
   addEventListener('submit', capture, true);
   addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target && e.target.type === 'password') capture(); }, true);

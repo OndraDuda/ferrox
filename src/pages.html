@@ -151,10 +151,11 @@
   const PAGE = /*PAGE*/"historie";
   const DATA = /*DATA*/{};
   const ENGINE = /*ENGINE*/"servo";
+  const TOKEN = /*TOKEN*/"";
 
   const $app = document.getElementById('app');
   const api = (cmd, args = {}) => {
-    try { window.ipc.postMessage(JSON.stringify({ t: 'api', cmd, ...args })); } catch (_) {}
+    try { window.ipc.postMessage(JSON.stringify({ ...args, t: 'api', cmd, token: TOKEN })); } catch (_) {}
   };
   const el = (tag, attrs = {}, ...kids) => {
     const e = document.createElement(tag);

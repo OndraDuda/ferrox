@@ -30,7 +30,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: ilammy/setup-nasm@v1
       - name: Build (Servo je velký – první sestavení trvá ~40 min)
-        run: cargo build --release
+        run: cargo build --release --locked
       - name: Instalátor (NSIS)
         shell: pwsh
         run: |

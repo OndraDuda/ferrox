@@ -40,7 +40,7 @@ Ctrl+T nová karta · Ctrl+W zavřít · Ctrl+Tab další karta · Ctrl+L adresa
 **Nejjednodušší je GitHub Actions** (`.github/workflows/release.yml`). Nahraj projekt na GitHub a pushni tag:
 
 ```sh
-git tag v0.2.0
+git tag v0.2.1
 git push --tags
 ```
 

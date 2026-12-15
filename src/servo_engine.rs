@@ -299,8 +299,15 @@ impl WebViewDelegate for TabDelegate {
         // `ipc?m=…` = zpráva ze stránky, která musí dorazit i když stránka hned odchází (odeslání formuláře)
         if !request.is_for_main_frame && url.starts_with(pages::SERVO_BASE) {
             if url.starts_with(&format!("{}ipc?", pages::SERVO_BASE)) {
+                // touto cestou smí přijít jen `login_save` (z content.js při odeslání formuláře);
+                // cokoli jiného (hlavně `api`) se zahodí – posílat ji umí každý rám i cizí web
                 if let Some((_, m)) = raw_url.query_pairs().find(|(k, _)| k == "m") {
-                    self.push(SEvent::Ipc(self.tab, m.into_owned()));
+                    let is_login_save = serde_json::from_str::<serde_json::Value>(&m)
+                        .ok()
+                        .is_some_and(|v| v["t"].as_str() == Some("login_save"));
+                    if is_login_save {
+                        self.push(SEvent::Ipc(self.tab, m.into_owned()));
+                    }
                 }
             }
             load.intercept(WebResourceResponse::new(raw_url)).cancel();
@@ -318,6 +325,9 @@ impl WebViewDelegate for TabDelegate {
                 let mut headers = http::HeaderMap::new();
                 headers.insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static("text/html; charset=utf-8"));
                 headers.insert(http::header::CACHE_CONTROL, http::HeaderValue::from_static("no-store"));
+                headers.insert(http::header::X_FRAME_OPTIONS, http::HeaderValue::from_static("DENY"));
+                headers.insert(http::header::CONTENT_SECURITY_POLICY, http::HeaderValue::from_static("frame-ancestors 'none'"));
+                headers.insert(http::header::X_CONTENT_TYPE_OPTIONS, http::HeaderValue::from_static("nosniff"));
                 let mut response = load.intercept(WebResourceResponse::new(raw_url).headers(headers));
                 response.send_body_data(html.into_bytes());
                 response.finish();

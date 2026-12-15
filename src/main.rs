@@ -23,7 +23,7 @@ mod surface;
 #[cfg(windows)]
 mod win_block;
 
-use pages::{display_url, engine_for, internal_page, internal_url, is_internal, is_newtab};
+use pages::{display_url, engine_for, internal_page, internal_url, is_internal, is_newtab, is_privileged};
 use serde_json::{Value, json};
 use servo_engine::{PendingControl, Pointer, SEvent, ServoEngine};
 use shields::{Shields, host_of};
@@ -147,6 +147,9 @@ struct Browser {
     last_poll: Instant,
     /// heslo čekající na potvrzení uložení: (id dotazu, původ, jméno, heslo)
     pw_pending: Option<(u64, String, String, String)>,
+    /// tajné číslo pro každou kartu – dostane ho jen hlavní rám stránky; `login_save` bez něj
+    /// (např. z reklamního iframe) se zahodí
+    login_nonce: HashMap<u32, String>,
     /// poslední práce s trezorem hesel (automatické zamknutí po nečinnosti)
     vault_used: Instant,
     /// kdy jsme naposledy připomněli zamčený trezor
@@ -276,7 +279,8 @@ impl Browser {
             .with_visible(false)
             .with_url(url)
             .with_devtools(true)
-            .with_clipboard(true)
+            // bez `with_clipboard(true)` – jinak by každá stránka mohla bez ptaní číst schránku
+            // (např. heslo zkopírované z trezoru); Ctrl+C / Ctrl+V fungují i tak
             .with_hotkeys_zoom(true)
             .with_back_forward_navigation_gestures(true)
             .with_initialization_script(CONTENT_JS)
@@ -316,6 +320,10 @@ impl Browser {
                 let html = pages::render(&page, &lock(&store), total.load(Ordering::Relaxed), EngineKind::System);
                 Response::builder()
                     .header("Content-Type", "text/html; charset=utf-8")
+                    .header("Cache-Control", "no-store")
+                    .header("X-Frame-Options", "DENY")
+                    .header("Content-Security-Policy", "frame-ancestors 'none'")
+                    .header("X-Content-Type-Options", "nosniff")
                     .body(Cow::Owned(html.into_bytes()))
                     .unwrap()
             });
@@ -493,6 +501,7 @@ impl Browser {
             return true;
         };
         self.pending.retain(|_, (tab, _)| *tab != id);
+        self.login_nonce.remove(&id);
         self.tabs.remove(idx); // drop WebView = zavření
         self.shields.remove_tab(id);
         #[cfg(not(windows))]
@@ -827,9 +836,15 @@ impl Browser {
         let tab_url = tab.url.clone();
         match msg["t"].as_str().unwrap_or("") {
             "key" => {
-                // zkratky ze stránky beru jen z aktivní karty
-                if id == self.active {
-                    return self.command(msg["k"].as_str().unwrap_or(""));
+                // zkratky ze stránky beru jen z aktivní karty a jen ty, které posílá content.js
+                // (stránka si tak nemůže sama zapnout celou obrazovku, vypnout štíty apod.)
+                const PAGE_KEYS: &[&str] = &[
+                    "newtab", "closetab", "back", "forward", "focusurl", "reload", "bookmark", "prevtab",
+                    "nexttab", "home", "history", "downloads", "zoomin", "zoomout", "zoomreset",
+                ];
+                let k = msg["k"].as_str().unwrap_or("");
+                if id == self.active && PAGE_KEYS.contains(&k) {
+                    return self.command(k);
                 }
             }
             "cosmetic" => {
@@ -856,11 +871,17 @@ impl Browser {
                 let token = msg["token"].as_str().and_then(|t| t.parse::<u64>().ok()).unwrap_or(0);
                 self.resolve_menu(token, msg["value"].as_str());
             }
-            "login_save" => self.offer_save_password(&tab_url, &msg),
+            "login_save" => {
+                let ok = self.login_nonce.get(&id).is_some_and(|n| msg["n"].as_str() == Some(n.as_str()));
+                if ok {
+                    self.offer_save_password(&tab_url, &msg);
+                }
+            }
             "login_query" => {
                 // vyplňujeme jen na přesně stejném původu jako je stránka v kartě
                 let origin = passwords::origin_of(&tab_url);
-                if origin.is_some() && origin.as_deref() == msg["origin"].as_str() {
+                // na nešifrovaném http:// nevyplňovat nikdy (útočník v síti by si podstrčil formulář)
+                if origin.as_deref().is_some_and(|o| o.starts_with("https://")) && origin.as_deref() == msg["origin"].as_str() {
                     let origin = origin.unwrap_or_default();
                     if lock(&self.store).vault.as_ref().is_some_and(|v| v.is_locked()) {
                         self.nag_locked_vault();
@@ -879,12 +900,14 @@ impl Browser {
                         .unwrap_or_default();
                     if !list.is_empty() {
                         let arg = Value::Array(list).to_string();
-                        self.eval_in_tab(id, &format!("window.__ferroxFill && __ferroxFill({arg})"));
+                        let o = serde_json::to_string(&origin).unwrap_or_default();
+                        // vyplnit jen pokud je v kartě pořád stejný původ (mezitím mohla odejít jinam)
+                        self.eval_in_tab(id, &format!("location.origin === {o} && window.__ferroxFill && __ferroxFill({arg})"));
                     }
                 }
             }
             // akce z interních stránek – jen z nich, ne z cizích webů
-            "api" if is_internal(&tab_url) => self.api(&msg),
+            "api" if is_privileged(&tab_url) && pages::api_token_ok(msg["token"].as_str().unwrap_or("")) => self.api(&msg),
             _ => {}
         }
         true
@@ -1000,6 +1023,23 @@ impl Browser {
         }
     }
 
+    /// Nová stránka v kartě → nové tajné číslo pro `login_save` (staré přestane platit).
+    fn rotate_login_nonce(&mut self, id: u32) {
+        let n = crypto::to_hex(&crypto::random_bytes::<16>());
+        self.login_nonce.insert(id, n);
+    }
+
+    /// Předá tajné číslo hlavnímu rámu stránky (iframe ho nevidí).
+    fn push_login_nonce(&self, id: u32) {
+        if let Some(n) = self.login_nonce.get(&id) {
+            let n = serde_json::to_string(n).unwrap_or_default();
+            self.eval_in_tab(
+                id,
+                &format!("try{{Object.defineProperty(window,'__ferroxN',{{value:{n},configurable:false}})}}catch(_){{}}"),
+            );
+        }
+    }
+
     fn eval_in_tab(&self, id: u32, js: &str) {
         if let Some(tab) = self.tab(id) {
             match &tab.view {
@@ -1042,9 +1082,28 @@ impl Browser {
             }
             "open_file" | "show_file" => {
                 let id = msg["id"].as_u64().unwrap_or(0);
-                let path = lock(&self.store).downloads.iter().find(|d| d.id == id).map(|d| d.path.clone());
+                let reveal = msg["cmd"] == "show_file";
+                let path = lock(&self.store)
+                    .downloads
+                    .iter()
+                    .find(|d| d.id == id && (reveal || d.state == DlState::Done))
+                    .map(|d| d.path.clone());
                 if let Some(path) = path {
-                    open_path(Path::new(&path), msg["cmd"] == "show_file");
+                    let path = Path::new(&path);
+                    // spustitelné soubory otevřít jen po potvrzení uživatelem
+                    if !reveal && is_executable_file(path) {
+                        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        let yes = rfd::MessageDialog::new()
+                            .set_title("Ferrox")
+                            .set_level(rfd::MessageLevel::Warning)
+                            .set_description(format!("Spustit program „{name}“?\n\nSpouštěj jen soubory ze zdrojů, kterým věříš."))
+                            .set_buttons(rfd::MessageButtons::YesNo)
+                            .show();
+                        if !matches!(yes, rfd::MessageDialogResult::Yes) {
+                            return;
+                        }
+                    }
+                    open_path(path, reveal);
                 }
             }
             "open_data_dir" => open_path(&shields::data_dir(), false),
@@ -1110,9 +1169,20 @@ impl Browser {
                 }
             }
             "copy" => {
-                let text = s("text");
-                match arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
-                    Ok(()) => self.toast("Zkopírováno do schránky"),
+                let text = zeroize::Zeroizing::new(s("text"));
+                match arboard::Clipboard::new().and_then(|mut c| c.set_text(text.as_str())) {
+                    Ok(()) => {
+                        self.toast("Zkopírováno do schránky – za 30 s se smaže");
+                        // heslo nenechávat ve schránce napořád
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_secs(30));
+                            if let Ok(mut c) = arboard::Clipboard::new() {
+                                if c.get_text().ok().as_deref() == Some(text.as_str()) {
+                                    let _ = c.set_text(String::new());
+                                }
+                            }
+                        });
+                    }
                     Err(e) => eprintln!("[schránka] {e}"),
                 }
             }
@@ -1183,7 +1253,11 @@ impl Browser {
                         tab.active_until = Instant::now() + Duration::from_secs(10);
                     }
                 }
+                if started {
+                    self.rotate_login_nonce(id);
+                }
                 if matches!(status, servo::LoadStatus::Complete) {
+                    self.push_login_nonce(id);
                     self.record_history(id);
                 }
                 self.push_state();
@@ -1595,7 +1669,10 @@ impl Browser {
                         tab.title = url;
                     }
                 }
-                if !started {
+                if started {
+                    self.rotate_login_nonce(id);
+                } else {
+                    self.push_login_nonce(id);
                     self.record_history(id);
                 }
                 self.push_state();
@@ -1815,10 +1892,39 @@ fn file_name_from_url(url: &str) -> String {
     let raw = path.rsplit('/').next().unwrap_or("");
     let name: String = percent_decode(raw)
         .chars()
-        .map(|c| if "\\/:*?\"<>|".contains(c) || c.is_control() { '_' } else { c })
+        .map(|c| if "\\/:*?\"<>|".contains(c) || c.is_control() || is_bidi_or_invisible(c) { '_' } else { c })
         .collect();
-    let name = name.trim().trim_matches('.').to_string();
+    let mut name = name.trim().trim_matches('.').trim().to_string();
+    // rezervované názvy Windows (CON, NUL, COM1.txt …)
+    let stem = name.split('.').next().unwrap_or("").trim().to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit());
+    if reserved {
+        name.insert(0, '_');
+    }
+    if name.chars().count() > 200 {
+        let ext = name.rsplit_once('.').map(|(_, e)| e.chars().take(16).collect::<String>()).unwrap_or_default();
+        let head: String = name.chars().take(180).collect();
+        name = if ext.is_empty() { head } else { format!("{head}.{ext}") };
+    }
     if name.is_empty() { "stazeny-soubor".into() } else { name }
+}
+
+/// Znaky, kterými jde zamaskovat příponu (`faktura\u{202E}fdp.exe` se ukáže jako `fakturaexe.pdf`).
+fn is_bidi_or_invisible(c: char) -> bool {
+    matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}' | '\u{061C}')
+}
+
+/// Spustitelný soubor (otevření = spuštění programu) → před otevřením se ptát.
+fn is_executable_file(path: &Path) -> bool {
+    const EXEC: &[&str] = &[
+        "exe", "msi", "msix", "appx", "bat", "cmd", "com", "scr", "pif", "ps1", "vbs", "vbe", "js", "jse",
+        "wsf", "wsh", "hta", "cpl", "lnk", "jar", "reg", "dll", "app", "pkg", "command", "sh", "run",
+        "appimage", "deb", "rpm", "desktop", "bin", "py", "pl",
+    ];
+    path.extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .is_some_and(|e| EXEC.contains(&e.as_str()))
 }
 
 /// `soubor.zip` → `soubor (1).zip`, pokud už existuje.
@@ -1853,7 +1959,16 @@ fn download_to(url: &str, path: &Path, progress: impl Fn(u64, u64)) -> bool {
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
-    let Ok(mut file) = std::fs::File::create(path) else { return false };
+    // create_new: nikdy nepřepsat existující soubor (unique_path ho mohl mezitím někdo vytvořit)
+    let Ok(mut file) = std::fs::OpenOptions::new().write(true).create_new(true).open(path) else { return false };
+    // Windows: „Mark of the Web“ – soubor z internetu, SmartScreen se před spuštěním zeptá
+    #[cfg(windows)]
+    {
+        let mut ads = path.as_os_str().to_owned();
+        ads.push(":Zone.Identifier");
+        let host_url: String = url.chars().filter(|c| !c.is_control()).collect();
+        let _ = std::fs::write(PathBuf::from(ads), format!("[ZoneTransfer]\r\nZoneId=3\r\nHostUrl={host_url}\r\n"));
+    }
     let mut reader = resp.into_body().into_with_config().limit(u64::MAX).reader();
     let mut buf = vec![0u8; 256 * 1024];
     let mut got = 0u64;
@@ -1885,10 +2000,14 @@ fn download_to(url: &str, path: &Path, progress: impl Fn(u64, u64)) -> bool {
 fn open_path(path: &Path, reveal: bool) {
     use std::process::Command;
     let result = if cfg!(windows) {
+        // plná cesta – jinak by Windows hledal explorer.exe nejdřív ve složce aplikace
+        let explorer = std::env::var_os("WINDIR")
+            .map(|w| PathBuf::from(w).join("explorer.exe"))
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\explorer.exe"));
         if reveal {
-            Command::new("explorer").arg(format!("/select,{}", path.display())).spawn()
+            Command::new(explorer).arg(format!("/select,{}", path.display())).spawn()
         } else {
-            Command::new("explorer").arg(path).spawn()
+            Command::new(explorer).arg(path).spawn()
         }
     } else if cfg!(target_os = "macos") {
         let mut c = Command::new("open");
@@ -2171,6 +2290,7 @@ fn main() -> wry::Result<()> {
         needs_paint: false,
         pointer_queue,
         pending: HashMap::new(),
+        login_nonce: HashMap::new(),
         next_token: 0x1234_5678_9abc_def0 ^ store::now(),
         last_poll: Instant::now(),
         pw_pending: None,

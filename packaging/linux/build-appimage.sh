@@ -5,7 +5,7 @@
 # AppImage = AppImage runtime (malý spouštěč) + squashfs obraz složky AppDir.
 set -e
 
-cargo build --release
+cargo build --release --locked
 
 APPDIR=target/Ferrox.AppDir
 rm -rf "$APPDIR"

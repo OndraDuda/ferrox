@@ -6,8 +6,8 @@ set -e
 VERSION=$(grep -m1 '^version' Cargo.toml | cut -d '"' -f2)
 
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
-cargo build --release --target aarch64-apple-darwin
-cargo build --release --target x86_64-apple-darwin
+cargo build --release --locked --target aarch64-apple-darwin
+cargo build --release --locked --target x86_64-apple-darwin
 
 APP=target/Ferrox.app
 rm -rf "$APP"

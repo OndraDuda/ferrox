@@ -299,6 +299,7 @@
   const TOTAL = /*TOTAL*/0;
   const SEARCH = /*SEARCH*/"https://www.google.com/search?q=";
   const ENGINE = /*ENGINE*/"servo";
+  const TOKEN = /*TOKEN*/"";
   document.getElementById('engineTag').textContent = (ENGINE === 'servo' ? '· engine Servo' : '· systémový engine') + ' · Štíty aktivní';
   const JMENO = '';   // sem si můžeš napsat jméno → „Dobré odpoledne, Ondřeji“
 
@@ -372,7 +373,7 @@
     rm.innerHTML = X;
     rm.onclick = (e) => {
       e.preventDefault();
-      window.ipc.postMessage(JSON.stringify({ t: 'api', cmd: 'unbookmark', url: b.url }));
+      window.ipc.postMessage(JSON.stringify({ t: 'api', cmd: 'unbookmark', url: b.url, token: TOKEN }));
       a.style.transition = 'opacity .25s, transform .25s';
       a.style.opacity = '0'; a.style.transform = 'scale(.9)';
       setTimeout(() => a.remove(), 250);

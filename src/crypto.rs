@@ -98,11 +98,19 @@ fn load_profile_key() -> ProfileKey {
         return ProfileKey { key, os_protected: false };
     }
     let key = random_key();
-    let _ = fs::write(key_file(), to_hex(key.as_ref()));
-    #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(key_file(), fs::Permissions::from_mode(0o600));
+        use std::io::Write;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        // soubor vznikne rovnou s právy jen pro vlastníka (žádné okno, kdy je čitelný pro ostatní)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Ok(mut f) = opts.open(key_file()) {
+            let _ = f.write_all(to_hex(key.as_ref()).as_bytes());
+        }
     }
     ProfileKey { key, os_protected: false }
 }

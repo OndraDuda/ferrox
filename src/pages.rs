@@ -2,10 +2,13 @@
 //!
 //! * v Servu se interní stránky servírují z adresy `https://ferrox.internal/<stránka>`
 //!   (požadavek zachytí `servo_engine.rs`, na síť nikdy nejde)
-//! * v systémovém enginu přes vlastní protokol `ferrox://app/<stránka>`
-//!   (WebView2 na Windows ho vidí jako `http://ferrox.app/<stránka>`)
+//! * v systémovém enginu přes vlastní protokol `ferrox://localhost/<stránka>`
+//!   (WebView2 na Windows ho vidí jako `http://ferrox.localhost/<stránka>`)
 //!
-//! Stránky posílají akce přes `window.ipc.postMessage({t:'api', …})`, stejně v obou enginech.
+//! Stránky posílají akce přes `window.ipc.postMessage({t:'api', token, …})`, stejně v obou enginech.
+//! **Bezpečnost:** příkaz `api` se provede jen ze skutečné interní stránky (přesná adresa, kterou
+//! zachytává Ferrox sám – nikdy `about:blank` ani prázdná adresa vyskakovacího okna) a jen s tajným
+//! tokenem, který se generuje při každém spuštění a vkládá se jen do interních stránek.
 
 use crate::shields::host_of;
 use crate::store::{Data, EngineKind};
@@ -15,10 +18,28 @@ pub const NEWTAB_HTML: &str = include_str!("newtab.html");
 pub const PAGES_HTML: &str = include_str!("pages.html");
 
 pub const SERVO_BASE: &str = "https://ferrox.internal/";
+// `localhost` – na Windows z toho wry udělá `http://ferrox.localhost/`, což nikdy nevede na
+// veřejnou doménu (dřív `ferrox.app` = skutečná doména, kterou mohl kdokoli koupit)
 #[cfg(windows)]
-pub const SYSTEM_BASE: &str = "http://ferrox.app/";
+pub const SYSTEM_BASE: &str = "http://ferrox.localhost/";
 #[cfg(not(windows))]
-pub const SYSTEM_BASE: &str = "ferrox://app/";
+pub const SYSTEM_BASE: &str = "ferrox://localhost/";
+
+/// Tajný token pro příkazy `api` (32 náhodných bajtů, nový při každém spuštění).
+pub fn api_token() -> &'static str {
+    static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TOKEN.get_or_init(|| crate::crypto::to_hex(&crate::crypto::random_bytes::<32>()))
+}
+
+/// Porovnání tokenu v konstantním čase.
+pub fn api_token_ok(given: &str) -> bool {
+    let want = api_token().as_bytes();
+    let given = given.as_bytes();
+    if given.len() != want.len() {
+        return false;
+    }
+    given.iter().zip(want).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+}
 
 /// Interní stránky, které existují.
 pub const PAGES: &[&str] = &["newtab", "historie", "stazene", "hesla", "stity", "nastaveni"];
@@ -39,9 +60,12 @@ pub const COMPAT_SITES: &[&str] = &[
 /// Která interní stránka je na této adrese (bere všechny podoby adres).
 pub fn internal_page(url: &str) -> Option<String> {
     let lower = url.trim().to_lowercase();
-    let rest = [SERVO_BASE, "ferrox://app/", "http://ferrox.app/", "ferrox://"]
-        .iter()
-        .find_map(|base| lower.strip_prefix(base))?;
+    // jen adresy, které Ferrox opravdu zachytí sám (na síť nikdy nejdou)
+    #[cfg(windows)]
+    const BASES: &[&str] = &[SERVO_BASE, "http://ferrox.localhost/", "ferrox://localhost/", "ferrox://"];
+    #[cfg(not(windows))]
+    const BASES: &[&str] = &[SERVO_BASE, "ferrox://localhost/", "ferrox://"];
+    let rest = BASES.iter().find_map(|base| lower.strip_prefix(base))?;
     let page = rest.split(['/', '?', '#']).next().unwrap_or("");
     let page = if page.is_empty() { "newtab" } else { page };
     PAGES.contains(&page).then(|| page.to_string())
@@ -49,6 +73,14 @@ pub fn internal_page(url: &str) -> Option<String> {
 
 pub fn is_internal(url: &str) -> bool {
     url.is_empty() || url == "about:blank" || internal_page(url).is_some()
+}
+
+/// Smí stránka na této adrese volat příkazy `api`? Jen skutečně načtená interní stránka
+/// v adrese, kterou servíruje Ferrox (ne prázdná adresa / about:blank – to umí vyrobit každý web
+/// přes `window.open()`).
+pub fn is_privileged(url: &str) -> bool {
+    let lower = url.trim().to_lowercase();
+    internal_page(url).is_some() && (lower.starts_with(SERVO_BASE) || lower.starts_with(SYSTEM_BASE))
 }
 
 pub fn is_newtab(url: &str) -> bool {
@@ -137,13 +169,15 @@ pub fn render(page: &str, data: &Data, total_blocked: u64, engine: EngineKind) -
             .replace("/*BOOKMARKS*/[]", &js(&json!(data.settings.bookmarks)))
             .replace("/*TOTAL*/0", &total_blocked.to_string())
             .replace("/*SEARCH*/\"https://www.google.com/search?q=\"", &js(&json!(data.search_url())))
-            .replace("/*ENGINE*/\"servo\"", &js(&json!(engine))),
+            .replace("/*ENGINE*/\"servo\"", &js(&json!(engine)))
+            .replace("/*TOKEN*/\"\"", &js(&json!(api_token()))),
         _ => {
             let payload = page_data(page, data, total_blocked);
             PAGES_HTML
                 .replace("/*PAGE*/\"historie\"", &js(&json!(page)))
                 .replace("/*DATA*/{}", &js(&payload))
                 .replace("/*ENGINE*/\"servo\"", &js(&json!(engine)))
+                .replace("/*TOKEN*/\"\"", &js(&json!(api_token())))
         }
     }
 }
@@ -232,8 +266,12 @@ mod tests {
     #[test]
     fn interni_adresy() {
         assert_eq!(internal_page("https://ferrox.internal/historie").as_deref(), Some("historie"));
-        assert_eq!(internal_page("ferrox://app/stazene?x=1").as_deref(), Some("stazene"));
-        assert_eq!(internal_page("http://ferrox.app/").as_deref(), Some("newtab"));
+        assert_eq!(internal_page("ferrox://localhost/stazene?x=1").as_deref(), Some("stazene"));
+        assert_eq!(internal_page("http://ferrox.app/"), None);
+        assert!(!is_privileged(""));
+        assert!(!is_privileged("about:blank"));
+        assert!(!is_privileged("https://ferrox.internal.evil.cz/hesla"));
+        assert!(is_privileged("https://ferrox.internal/hesla"));
         assert_eq!(internal_page("ferrox://nastaveni").as_deref(), Some("nastaveni"));
         assert_eq!(internal_page("https://ferrox.internal/neexistuje"), None);
         assert_eq!(internal_page("https://seznam.cz/"), None);
