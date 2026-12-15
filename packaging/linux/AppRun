@@ -1,0 +1,21 @@
+#!/bin/sh
+# Ferrox AppImage – spouštěč
+HERE="$(dirname "$(readlink -f "$0")")"
+
+# Záložní engine potřebuje systémový WebKitGTK 4.1 (má ho většina distribucí s GNOME/KDE)
+if ! ldconfig -p 2>/dev/null | grep -q "libwebkit2gtk-4.1.so.0"; then
+  MSG="Ferrox potřebuje knihovnu WebKitGTK 4.1.
+
+Ubuntu / Mint / Debian:  sudo apt install libwebkit2gtk-4.1-0
+Fedora:                  sudo dnf install webkit2gtk4.1
+Arch:                    sudo pacman -S webkit2gtk-4.1
+openSUSE:                sudo zypper install libwebkit2gtk-4_1-0"
+  if command -v zenity >/dev/null 2>&1; then zenity --error --title="Ferrox" --text="$MSG" 2>/dev/null
+  elif command -v kdialog >/dev/null 2>&1; then kdialog --title "Ferrox" --error "$MSG"
+  elif command -v notify-send >/dev/null 2>&1; then notify-send "Ferrox" "$MSG"
+  fi
+  echo "$MSG" >&2
+  exit 1
+fi
+
+exec "$HERE/usr/bin/ferrox" "$@"

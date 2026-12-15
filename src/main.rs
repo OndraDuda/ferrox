@@ -1,0 +1,2341 @@
+// V release buildu na Windows nezobrazovat černé okno konzole.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+//! **Ferrox** – prohlížeč v Rustu s vlastním enginem.
+//!
+//! * okno: `tao`; lišta (karty, adresa, tlačítka) je malý webview nahoře (`ui.html`)
+//! * **hlavní engine: Servo** – webový engine napsaný v Rustu, je přímo v aplikaci
+//!   (`servo_engine.rs`, kreslí přes OpenGL do plochy pod lištou – `surface.rs`)
+//! * **záložní engine: systémový** (WebView2 / WebKit přes `wry`) pro weby, které Servo
+//!   zatím nezvládá – přepíná se automaticky nebo jedním kliknutím
+//! * **Štíty** = adblock postavený na `adblock` crate (stejný engine jako Brave)
+//! * historie, záložky, stahování, statistiky – interní stránky `ferrox://…` (`pages.rs`)
+
+#[cfg(not(windows))]
+mod cb_block;
+mod crypto;
+mod pages;
+mod passwords;
+mod servo_engine;
+mod shields;
+mod store;
+mod surface;
+#[cfg(windows)]
+mod win_block;
+
+use pages::{display_url, engine_for, internal_page, internal_url, is_internal, is_newtab};
+use serde_json::{Value, json};
+use servo_engine::{PendingControl, Pointer, SEvent, ServoEngine};
+use shields::{Shields, host_of};
+use std::{
+    borrow::Cow,
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use store::{DlState, Download, EngineKind, Store, lock};
+use surface::LRect;
+use tao::{
+    dpi::{LogicalSize, PhysicalSize},
+    event::{ElementState, Event, MouseButton, MouseScrollDelta, WindowEvent},
+    event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
+    keyboard::ModifiersState,
+    window::{Fullscreen, Icon, Theme, Window, WindowBuilder},
+};
+use wry::{
+    NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder,
+    dpi::{LogicalPosition, LogicalSize as WryLogicalSize},
+    http::{Request, Response},
+};
+
+const UI_HTML: &str = include_str!("ui.html");
+const CONTENT_JS: &str = include_str!("content.js");
+const MENU_JS: &str = include_str!("menu.js");
+
+/// Výška horní lišty (karty + adresní řádek) v logických pixelech.
+const UI_HEIGHT: f64 = 90.0;
+
+// ---------------------------------------------------------------- události
+
+#[derive(Debug)]
+pub enum UserEvent {
+    /// zpráva z horní lišty
+    Ui(String),
+    /// zpráva ze stránky v kartě (content.js / interní stránky)
+    Content(u32, String),
+    /// systémový engine: začátek (true) / konec (false) načítání
+    PageLoad(u32, bool, String),
+    Title(u32, String),
+    /// stránka chce otevřít nové okno (target=_blank, window.open)
+    OpenTab(String),
+    /// na pozadí se stáhly nové filtrační seznamy
+    FiltersDownloaded,
+    /// Linux/macOS: hotová content-blocker pravidla (JSON) ke zkompilování ve WebKitu
+    #[cfg_attr(windows, allow(dead_code))]
+    ContentRules(String),
+    /// Linux/macOS: pravidla načtena (nebo vypršel čas) → můžeme otevřít první kartu
+    #[cfg_attr(windows, allow(dead_code))]
+    BlockerReady,
+    /// Servo chce, abychom zpracovali jeho práci (`spin_event_loop`)
+    ServoWake,
+    /// zprávy ze stránky v Servu (JSON pole)
+    ServoIpc(u32, String),
+    /// systémový engine začal / dokončil stahování
+    SysDownloadStarted(String, String),
+    SysDownloadDone(String, Option<String>, bool),
+    /// naše stahování (pro Servo): průběh a konec
+    DlProgress(u64, u64, u64),
+    DlDone(u64, bool),
+}
+
+// ---------------------------------------------------------------- karty
+
+enum View {
+    Servo(servo::WebView),
+    System(WebView),
+}
+
+struct Tab {
+    id: u32,
+    view: View,
+    title: String,
+    url: String,
+    loading: bool,
+    can_back: bool,
+    can_forward: bool,
+    /// kdy se naposledy načítala stránka (Servo: jak často se ptát na zprávy ze stránky)
+    active_until: Instant,
+}
+
+impl Tab {
+    fn kind(&self) -> EngineKind {
+        match self.view {
+            View::Servo(_) => EngineKind::Servo,
+            View::System(_) => EngineKind::System,
+        }
+    }
+}
+
+struct Browser {
+    window: Window,
+    /// Společná datová složka systémového enginu (cookies, přihlášení, cache)
+    web_context: WebContext,
+    ui: WebView,
+    tabs: Vec<Tab>,
+    active: u32,
+    next_id: u32,
+    fullscreen: bool,
+    shields: Rc<Shields>,
+    store: Store,
+    total_blocked: Arc<AtomicU64>,
+    proxy: EventLoopProxy<UserEvent>,
+    servo: Option<ServoEngine>,
+    /// Servo: myš, klávesnice, překreslení
+    mouse: (f64, f64),
+    mods: ModifiersState,
+    content_focused: bool,
+    needs_paint: bool,
+    pointer_queue: Rc<RefCell<Vec<Pointer>>>,
+    pending: HashMap<u64, (u32, PendingControl)>,
+    next_token: u64,
+    last_poll: Instant,
+    /// heslo čekající na potvrzení uložení: (id dotazu, původ, jméno, heslo)
+    pw_pending: Option<(u64, String, String, String)>,
+    /// poslední práce s trezorem hesel (automatické zamknutí po nečinnosti)
+    vault_used: Instant,
+    /// kdy jsme naposledy připomněli zamčený trezor
+    vault_nag: Option<Instant>,
+    /// Linux/macOS adblock pro systémový engine (WebKit content blocker)
+    #[cfg(not(windows))]
+    blocker: Rc<cb_block::ContentBlocker>,
+    /// první stránka čeká, než se načtou pravidla adblocku
+    pending_start: Option<String>,
+    /// Linux: GTK kontejner, do kterého se skládají webview
+    #[cfg(target_os = "linux")]
+    fixed: gtk::Fixed,
+    /// macOS: menu (bez něj nefunguje Cmd+C / Cmd+V)
+    #[cfg(target_os = "macos")]
+    _menu: muda::Menu,
+}
+
+impl Browser {
+    fn top(&self) -> f64 {
+        if self.fullscreen { 0.0 } else { UI_HEIGHT }
+    }
+
+    fn scale(&self) -> f64 {
+        self.window.scale_factor()
+    }
+
+    fn window_size(&self) -> (f64, f64) {
+        let size = self.window.inner_size().to_logical::<f64>(self.scale());
+        (size.width, size.height)
+    }
+
+    fn ui_bounds(&self) -> Rect {
+        let (w, _) = self.window_size();
+        Rect {
+            position: LogicalPosition::new(0.0, 0.0).into(),
+            size: WryLogicalSize::new(w, UI_HEIGHT).into(),
+        }
+    }
+
+    fn content_rect(&self) -> LRect {
+        let (w, h) = self.window_size();
+        let top = self.top();
+        LRect { x: 0.0, y: top, w, h: (h - top).max(1.0) }
+    }
+
+    fn content_bounds(&self) -> Rect {
+        let r = self.content_rect();
+        Rect {
+            position: LogicalPosition::new(r.x, r.y).into(),
+            size: WryLogicalSize::new(r.w, r.h).into(),
+        }
+    }
+
+    fn content_physical(&self) -> PhysicalSize<u32> {
+        let r = self.content_rect();
+        let s = self.scale();
+        PhysicalSize::new((r.w * s).round().max(1.0) as u32, (r.h * s).round().max(1.0) as u32)
+    }
+
+    fn layout(&mut self) {
+        let _ = self.ui.set_bounds(self.ui_bounds());
+        let _ = self.ui.set_visible(!self.fullscreen);
+        let bounds = self.content_bounds();
+        for tab in &self.tabs {
+            if let View::System(wv) = &tab.view {
+                let _ = wv.set_bounds(bounds);
+            }
+        }
+        let rect = self.content_rect();
+        let size = self.content_physical();
+        let scale = self.scale();
+        if let Some(servo) = &self.servo {
+            servo.surface.set_rect(rect, scale);
+            servo.resize(size);
+            let size = servo.size();
+            for tab in &self.tabs {
+                if let View::Servo(wv) = &tab.view {
+                    wv.resize(wry::dpi::PhysicalSize::new(size.width, size.height));
+                }
+            }
+        }
+        self.needs_paint = true;
+    }
+
+    fn active_tab(&self) -> Option<&Tab> {
+        self.tabs.iter().find(|t| t.id == self.active)
+    }
+
+    fn tab(&self, id: u32) -> Option<&Tab> {
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
+    fn tab_mut(&mut self, id: u32) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    /// Najde kartu podle webview Serva (pro okna otevřená stránkou).
+    fn route(&self, url: &str) -> EngineKind {
+        engine_for(&lock(&self.store), url)
+    }
+
+    /// Interní adresa (`ferrox://historie`) → skutečná adresa pro daný engine.
+    fn real_url(url: &str, kind: EngineKind) -> String {
+        match internal_page(url) {
+            Some(page) => internal_url(&page, kind),
+            None if url.is_empty() => internal_url("newtab", kind),
+            None => url.to_string(),
+        }
+    }
+
+    // ------------------------------------------------------------ vytvoření webview
+
+    fn make_system_view(&mut self, id: u32, url: &str) -> Option<WebView> {
+        let proxy = self.proxy.clone();
+        let p_ipc = proxy.clone();
+        let p_load = proxy.clone();
+        let p_title = proxy.clone();
+        let p_new = proxy.clone();
+        let p_dl = proxy.clone();
+        let p_dl_done = proxy.clone();
+        let store = self.store.clone();
+        let total = self.total_blocked.clone();
+        let bounds = self.content_bounds();
+
+        let builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
+            .with_bounds(bounds)
+            .with_visible(false)
+            .with_url(url)
+            .with_devtools(true)
+            .with_clipboard(true)
+            .with_hotkeys_zoom(true)
+            .with_back_forward_navigation_gestures(true)
+            .with_initialization_script(CONTENT_JS)
+            .with_ipc_handler(move |req: Request<String>| {
+                let _ = p_ipc.send_event(UserEvent::Content(id, req.into_body()));
+            })
+            .with_on_page_load_handler(move |ev, url| {
+                let started = matches!(ev, PageLoadEvent::Started);
+                let _ = p_load.send_event(UserEvent::PageLoad(id, started, url));
+            })
+            .with_document_title_changed_handler(move |title| {
+                let _ = p_title.send_event(UserEvent::Title(id, title));
+            })
+            .with_new_window_req_handler(move |url, features| {
+                // Windows: vyskakovací okna s rozměry (přihlášení přes Google, Microsoft, Apple…)
+                // nechat otevřít jako skutečné okno, ať funguje `window.opener`
+                if cfg!(windows) && features.size.is_some() {
+                    return NewWindowResponse::Allow;
+                }
+                let _ = p_new.send_event(UserEvent::OpenTab(url));
+                NewWindowResponse::Deny
+            })
+            .with_download_started_handler(move |url, path| {
+                // stahovat rovnou do složky Stažené soubory
+                if let (Some(dir), Some(name)) = (dirs::download_dir(), path.file_name()) {
+                    *path = unique_path(&dir, &name.to_string_lossy());
+                }
+                let _ = p_dl.send_event(UserEvent::SysDownloadStarted(url, path.display().to_string()));
+                true
+            })
+            .with_download_completed_handler(move |url, path, ok| {
+                let path = path.map(|p| p.display().to_string());
+                let _ = p_dl_done.send_event(UserEvent::SysDownloadDone(url, path, ok));
+            })
+            .with_custom_protocol("ferrox".into(), move |_id, req| {
+                let page = internal_page(&req.uri().to_string()).unwrap_or_else(|| "newtab".into());
+                let html = pages::render(&page, &lock(&store), total.load(Ordering::Relaxed), EngineKind::System);
+                Response::builder()
+                    .header("Content-Type", "text/html; charset=utf-8")
+                    .body(Cow::Owned(html.into_bytes()))
+                    .unwrap()
+            });
+
+        // macOS: WKWebView se jinak nepředstavuje jako Safari a Google pak odmítne přihlášení
+        #[cfg(target_os = "macos")]
+        let builder = builder.with_user_agent(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15",
+        );
+
+        // Linux/macOS: zapnout/vypnout content blocker podle toho, kam karta naviguje
+        #[cfg(not(windows))]
+        let builder = {
+            let blocker = self.blocker.clone();
+            let shields = self.shields.clone();
+            builder.with_navigation_handler(move |url| {
+                let host = host_of(&url);
+                blocker.set_wanted(id, !shields.disabled_hosts.borrow().contains(&host));
+                true
+            })
+        };
+
+        #[cfg(target_os = "linux")]
+        let built = {
+            use wry::WebViewBuilderExtUnix;
+            builder.build_gtk(&self.fixed)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let built = builder.build_as_child(&self.window);
+
+        let webview = match built {
+            Ok(wv) => wv,
+            Err(e) => {
+                eprintln!("Nepodařilo se vytvořit kartu: {e}");
+                return None;
+            }
+        };
+
+        #[cfg(windows)]
+        if let Err(e) = win_block::install(&webview, self.shields.clone(), id) {
+            eprintln!("[štíty] nepodařilo se zapnout blokování: {e}");
+        }
+        #[cfg(not(windows))]
+        {
+            let wanted = !self.shields.disabled_hosts.borrow().contains(&host_of(url));
+            self.blocker.register(id, &webview, wanted);
+        }
+        Some(webview)
+    }
+
+    fn make_view(&mut self, id: u32, url: &str, kind: EngineKind) -> Option<View> {
+        let url = Self::real_url(url, kind);
+        match (kind, &self.servo) {
+            (EngineKind::Servo, Some(servo)) => {
+                let wv = servo.create(id, &url);
+                let size = servo.size();
+                wv.resize(wry::dpi::PhysicalSize::new(size.width, size.height));
+                Some(View::Servo(wv))
+            }
+            _ => {
+                let url = Self::real_url(&url, EngineKind::System);
+                self.make_system_view(id, &url).map(View::System)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ karty
+
+    fn new_tab(&mut self, url: &str, activate: bool) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let kind = self.route(url);
+        let Some(view) = self.make_view(id, url, kind) else { return };
+        self.add_tab(id, view, url, activate);
+    }
+
+    fn add_tab(&mut self, id: u32, view: View, url: &str, activate: bool) {
+        self.shields.tab_host.borrow_mut().insert(id, host_of(url));
+        self.tabs.push(Tab {
+            id,
+            view,
+            title: if is_newtab(url) { "Nová karta".into() } else { url.into() },
+            url: url.into(),
+            loading: true,
+            can_back: false,
+            can_forward: false,
+            active_until: Instant::now() + Duration::from_secs(20),
+        });
+        if activate || self.tabs.len() == 1 {
+            self.switch_tab(id);
+            if is_newtab(url) {
+                self.focus_url_bar();
+            }
+        } else {
+            self.push_state();
+        }
+    }
+
+    /// Zobrazí aktivní kartu, ostatní schová.
+    fn apply_visibility(&mut self) {
+        let active = self.active;
+        let mut servo_active = false;
+        for tab in &self.tabs {
+            let visible = tab.id == active;
+            match &tab.view {
+                View::System(wv) => {
+                    let _ = wv.set_visible(visible);
+                }
+                View::Servo(wv) => {
+                    if visible {
+                        servo_active = true;
+                        wv.show();
+                        wv.set_focused(true);
+                    } else {
+                        wv.hide();
+                        wv.set_focused(false);
+                    }
+                }
+            }
+        }
+        if let Some(servo) = &self.servo {
+            servo.surface.set_visible(servo_active);
+        }
+        self.needs_paint = true;
+    }
+
+    fn switch_tab(&mut self, id: u32) {
+        if !self.tabs.iter().any(|t| t.id == id) {
+            return;
+        }
+        self.active = id;
+        self.dismiss_controls();
+        self.apply_visibility();
+        if let Some(tab) = self.active_tab() {
+            match &tab.view {
+                View::System(wv) => {
+                    let _ = wv.focus();
+                }
+                View::Servo(_) => self.focus_content(),
+            }
+        }
+        self.push_state();
+    }
+
+    /// Přepne kartu na jiný engine (stejná adresa).
+    fn switch_engine(&mut self, id: u32, url: &str, kind: EngineKind) {
+        let Some(view) = self.make_view(id, url, kind) else { return };
+        let Some(idx) = self.tabs.iter().position(|t| t.id == id) else { return };
+        let old = std::mem::replace(&mut self.tabs[idx].view, view);
+        #[cfg(not(windows))]
+        if matches!(old, View::System(_)) {
+            self.blocker.unregister(id);
+            if matches!(self.tabs[idx].view, View::System(_)) {
+                if let View::System(wv) = &self.tabs[idx].view {
+                    let wanted = !self.shields.disabled_hosts.borrow().contains(&host_of(url));
+                    self.blocker.register(id, wv, wanted);
+                }
+            }
+        }
+        drop(old);
+        self.tabs[idx].url = url.to_string();
+        self.tabs[idx].loading = true;
+        self.tabs[idx].can_back = false;
+        self.tabs[idx].can_forward = false;
+        self.pending.retain(|_, (tab, _)| *tab != id);
+        if id == self.active {
+            self.apply_visibility();
+        }
+        self.push_state();
+    }
+
+    /// Vrací `false`, když byla zavřena poslední karta (→ konec aplikace).
+    fn close_tab(&mut self, id: u32) -> bool {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == id) else {
+            return true;
+        };
+        self.pending.retain(|_, (tab, _)| *tab != id);
+        self.tabs.remove(idx); // drop WebView = zavření
+        self.shields.remove_tab(id);
+        #[cfg(not(windows))]
+        self.blocker.unregister(id);
+        if self.tabs.is_empty() {
+            return false;
+        }
+        if self.active == id {
+            let next = self.tabs[idx.min(self.tabs.len() - 1)].id;
+            self.switch_tab(next);
+        } else {
+            self.push_state();
+        }
+        true
+    }
+
+    fn cycle_tab(&mut self, dir: i32) {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == self.active) else {
+            return;
+        };
+        let len = self.tabs.len() as i32;
+        let next = ((idx as i32 + dir).rem_euclid(len)) as usize;
+        let id = self.tabs[next].id;
+        self.switch_tab(id);
+    }
+
+    fn focus_url_bar(&mut self) {
+        self.content_focused = false;
+        let _ = self.ui.focus();
+        let _ = self.ui.evaluate_script("window.rb && rb.focusUrl()");
+    }
+
+    /// Klávesnice patří stránce v Servu.
+    fn focus_content(&mut self) {
+        self.content_focused = true;
+        let _ = self.ui.focus_parent();
+        #[cfg(target_os = "linux")]
+        if let Some(servo) = &self.servo {
+            use gtk::prelude::*;
+            servo.surface.area.grab_focus();
+        }
+    }
+
+    fn toast(&self, msg: &str) {
+        let arg = serde_json::to_string(msg).unwrap_or_default();
+        let _ = self.ui.evaluate_script(&format!("window.rb && rb.toast({arg})"));
+    }
+
+    // ------------------------------------------------------------ stav lišty
+
+    fn push_state(&self) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let host = host_of(&tab.url);
+        let internal = is_internal(&tab.url);
+        let shields_on = !self.shields.disabled_hosts.borrow().contains(&host);
+        let blocked = self.shields.blocked_per_tab.borrow().get(&tab.id).copied().unwrap_or(0);
+        let (bookmarked, downloads, servo_available) = {
+            let d = lock(&self.store);
+            (d.is_bookmarked(&tab.url), d.active_downloads(), d.servo_available)
+        };
+        // počet zablokovaných zná Servo všude, systémový engine jen na Windows
+        let count_known = tab.kind() == EngineKind::Servo || cfg!(windows);
+
+        let tabs: Vec<Value> = self
+            .tabs
+            .iter()
+            .map(|t| {
+                json!({
+                    "id": t.id,
+                    "title": t.title,
+                    "host": if is_internal(&t.url) { String::new() } else { host_of(&t.url) },
+                    "loading": t.loading,
+                    "active": t.id == self.active,
+                    "engine": t.kind(),
+                })
+            })
+            .collect();
+
+        let (can_back, can_forward) = match &tab.view {
+            View::System(wv) => (wv.can_go_back().unwrap_or(false), wv.can_go_forward().unwrap_or(false)),
+            View::Servo(_) => (tab.can_back, tab.can_forward),
+        };
+
+        let state = json!({
+            "tabs": tabs,
+            "url": display_url(&tab.url),
+            "internal": internal,
+            "title": tab.title,
+            "secure": tab.url.starts_with("https://") && !internal,
+            "canBack": can_back,
+            "canForward": can_forward,
+            "shieldsOn": shields_on,
+            "blocked": if count_known { json!(blocked) } else { Value::Null },
+            "bookmarked": bookmarked,
+            "engine": tab.kind(),
+            "systemEngine": pages::system_engine_name(),
+            "canSwitch": servo_available && !internal,
+            "downloads": downloads,
+        });
+        let _ = self.ui.evaluate_script(&format!("window.rb && rb.render({state})"));
+        self.window.set_title(&format!("{} – Ferrox", tab.title));
+    }
+
+    /// Uloží nastavení (stav štítů se drží v `Shields`, zbytek ve `store`).
+    fn save_settings(&self) {
+        let mut d = lock(&self.store);
+        d.settings.shields_disabled = self.shields.disabled_hosts.borrow().iter().cloned().collect();
+        d.settings.total_blocked = self.total_blocked.load(Ordering::Relaxed);
+        d.settings.blocked_domains = self.shields.domains.borrow().clone();
+        d.save_settings();
+    }
+
+    // ------------------------------------------------------------ akce
+
+    fn navigate(&mut self, input: &str) {
+        let search = lock(&self.store).search_url();
+        let url = resolve_input(input, search);
+        self.load_in_active(&url);
+    }
+
+    /// Načte adresu v aktivní kartě – případně přepne engine.
+    fn load_in_active(&mut self, url: &str) {
+        let Some(tab) = self.active_tab() else { return };
+        let (id, current) = (tab.id, tab.kind());
+        let wanted = self.route(url);
+        if wanted != current {
+            self.switch_engine(id, url, wanted);
+            return;
+        }
+        let real = Self::real_url(url, current);
+        if let Some(tab) = self.active_tab() {
+            match &tab.view {
+                View::System(wv) => {
+                    let _ = wv.load_url(&real);
+                    let _ = wv.focus();
+                }
+                View::Servo(wv) => {
+                    if let Ok(u) = url::Url::parse(&real) {
+                        wv.load(u);
+                    }
+                }
+            }
+        }
+        if current == EngineKind::Servo {
+            self.focus_content();
+        }
+    }
+
+    fn toggle_bookmark(&mut self) {
+        let Some(tab) = self.active_tab() else { return };
+        if is_internal(&tab.url) {
+            return;
+        }
+        let (url, title) = (tab.url.clone(), tab.title.clone());
+        {
+            let mut d = lock(&self.store);
+            let b = &mut d.settings.bookmarks;
+            if let Some(pos) = b.iter().position(|b| b.url == url) {
+                b.remove(pos);
+            } else {
+                b.push(store::Bookmark { title, url });
+            }
+        }
+        self.save_settings();
+        self.push_state();
+    }
+
+    fn reload_active(&self) {
+        if let Some(tab) = self.active_tab() {
+            match &tab.view {
+                View::System(wv) => {
+                    let _ = wv.reload();
+                }
+                View::Servo(wv) => wv.reload(),
+            }
+        }
+    }
+
+    fn toggle_shields(&mut self) {
+        let Some(tab) = self.active_tab() else { return };
+        let host = host_of(&tab.url);
+        if host.is_empty() || is_internal(&tab.url) {
+            return;
+        }
+        let enabled = {
+            let mut disabled = self.shields.disabled_hosts.borrow_mut();
+            if !disabled.remove(&host) {
+                disabled.insert(host);
+                false
+            } else {
+                true
+            }
+        };
+        #[cfg(not(windows))]
+        self.blocker.set_wanted(tab.id, enabled);
+        #[cfg(windows)]
+        let _ = enabled;
+        self.save_settings();
+        self.reload_active();
+        self.push_state();
+    }
+
+    /// Přepne engine pro aktuální web (a zapamatuje si to).
+    fn toggle_engine(&mut self) {
+        let Some(tab) = self.active_tab() else { return };
+        if is_internal(&tab.url) || !lock(&self.store).servo_available {
+            return;
+        }
+        let (id, url, current) = (tab.id, tab.url.clone(), tab.kind());
+        let host = host_of(&url);
+        let new = match current {
+            EngineKind::Servo => EngineKind::System,
+            EngineKind::System => EngineKind::Servo,
+        };
+        if !host.is_empty() {
+            lock(&self.store).settings.site_engine.insert(host.clone(), new);
+            self.save_settings();
+        }
+        self.switch_engine(id, &url, new);
+        self.toast(&match new {
+            EngineKind::Servo => format!("{host} teď běží ve vlastním enginu Servo"),
+            EngineKind::System => format!("{host} teď běží v systémovém enginu ({})", pages::system_engine_name()),
+        });
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        self.fullscreen = !self.fullscreen;
+        self.window
+            .set_fullscreen(self.fullscreen.then_some(Fullscreen::Borderless(None)));
+        self.layout();
+    }
+
+    fn open_page(&mut self, page: &str) {
+        let url = format!("ferrox://{page}");
+        // už otevřená? → přepnout na ni
+        if let Some(id) = self
+            .tabs
+            .iter()
+            .find(|t| internal_page(&t.url).as_deref() == Some(page))
+            .map(|t| t.id)
+        {
+            self.switch_tab(id);
+            self.reload_active();
+            return;
+        }
+        match self.active_tab() {
+            Some(t) if is_newtab(&t.url) => self.load_in_active(&url),
+            _ => self.new_tab(&url, true),
+        }
+    }
+
+    fn zoom(&self, factor: f32) {
+        if let Some(Tab { view: View::Servo(wv), .. }) = self.active_tab() {
+            let z = if factor == 0.0 { 1.0 } else { (wv.page_zoom() * factor).clamp(0.3, 5.0) };
+            wv.set_page_zoom(z);
+        } else if let Some(Tab { view: View::System(wv), .. }) = self.active_tab() {
+            let js = if factor == 0.0 {
+                "document.body.style.zoom=''".to_string()
+            } else {
+                format!("document.body.style.zoom=(parseFloat(document.body.style.zoom||1)*{factor})")
+            };
+            let _ = wv.evaluate_script(&js);
+        }
+    }
+
+    /// Společné příkazy (tlačítka i klávesové zkratky). Vrací `false` = ukončit aplikaci.
+    fn command(&mut self, cmd: &str) -> bool {
+        match cmd {
+            "newtab" => self.new_tab("ferrox://newtab", true),
+            "closetab" => return self.close_tab(self.active),
+            "nexttab" => self.cycle_tab(1),
+            "prevtab" => self.cycle_tab(-1),
+            "focusurl" => self.focus_url_bar(),
+            "uifocus" => self.content_focused = false,
+            "back" => {
+                if let Some(t) = self.active_tab() {
+                    match &t.view {
+                        View::System(wv) => {
+                            let _ = wv.go_back();
+                        }
+                        View::Servo(wv) => {
+                            wv.go_back(1);
+                        }
+                    }
+                }
+            }
+            "forward" => {
+                if let Some(t) = self.active_tab() {
+                    match &t.view {
+                        View::System(wv) => {
+                            let _ = wv.go_forward();
+                        }
+                        View::Servo(wv) => {
+                            wv.go_forward(1);
+                        }
+                    }
+                }
+            }
+            "reload" => self.reload_active(),
+            "home" => self.load_in_active("ferrox://newtab"),
+            "bookmark" => self.toggle_bookmark(),
+            "shields" => self.toggle_shields(),
+            "engine" => self.toggle_engine(),
+            "fullscreen" => self.toggle_fullscreen(),
+            "history" => self.open_page("historie"),
+            "downloads" => self.open_page("stazene"),
+            "settings" => self.open_page("nastaveni"),
+            "passwords" => self.open_page("hesla"),
+            "stats" => self.open_page("stity"),
+            "zoomin" => self.zoom(1.1),
+            "zoomout" => self.zoom(1.0 / 1.1),
+            "zoomreset" => self.zoom(0.0),
+            "devtools" => match self.active_tab() {
+                Some(Tab { view: View::System(wv), .. }) => wv.open_devtools(),
+                _ => self.toast("Vývojářské nástroje jsou dostupné v systémovém enginu (tlačítko enginu vedle adresy)"),
+            },
+            _ => {}
+        }
+        true
+    }
+
+    // ------------------------------------------------------------ zprávy ze stránek
+
+    /// Zpráva ze stránky v kartě (stejná pro oba enginy). Vrací `false` = ukončit aplikaci.
+    fn content_message(&mut self, id: u32, body: &str) -> bool {
+        let Ok(msg) = serde_json::from_str::<Value>(body) else {
+            return true;
+        };
+        let Some(tab) = self.tab(id) else { return true };
+        let tab_url = tab.url.clone();
+        match msg["t"].as_str().unwrap_or("") {
+            "key" => {
+                // zkratky ze stránky beru jen z aktivní karty
+                if id == self.active {
+                    return self.command(msg["k"].as_str().unwrap_or(""));
+                }
+            }
+            "cosmetic" => {
+                let url = msg["url"].as_str().unwrap_or("");
+                // Some(..) = štíty jsou na tomto webu zapnuté
+                if let Some(css) = self.shields.cosmetic_css_for_url(id, url) {
+                    let arg = serde_json::to_string(&css).unwrap_or_default();
+                    self.eval_in_tab(id, &format!("window.__rbEnable && __rbEnable({arg})"));
+                }
+            }
+            "classes" => {
+                let list = |v: &Value| -> Vec<String> {
+                    v.as_array()
+                        .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+                        .unwrap_or_default()
+                };
+                let (classes, ids) = (list(&msg["c"]), list(&msg["i"]));
+                if let Some(css) = self.shields.cosmetic_css_for_classes(id, &classes, &ids) {
+                    let arg = serde_json::to_string(&css).unwrap_or_default();
+                    self.eval_in_tab(id, &format!("window.__rbCss && __rbCss({arg})"));
+                }
+            }
+            "menu" => {
+                let token = msg["token"].as_str().and_then(|t| t.parse::<u64>().ok()).unwrap_or(0);
+                self.resolve_menu(token, msg["value"].as_str());
+            }
+            "login_save" => self.offer_save_password(&tab_url, &msg),
+            "login_query" => {
+                // vyplňujeme jen na přesně stejném původu jako je stránka v kartě
+                let origin = passwords::origin_of(&tab_url);
+                if origin.is_some() && origin.as_deref() == msg["origin"].as_str() {
+                    let origin = origin.unwrap_or_default();
+                    if lock(&self.store).vault.as_ref().is_some_and(|v| v.is_locked()) {
+                        self.nag_locked_vault();
+                        return true;
+                    }
+                    self.vault_used = Instant::now();
+                    let list: Vec<Value> = lock(&self.store)
+                        .vault
+                        .as_ref()
+                        .map(|v| {
+                            v.for_origin(&origin)
+                                .iter()
+                                .map(|l| json!({ "username": l.username, "password": l.password }))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !list.is_empty() {
+                        let arg = Value::Array(list).to_string();
+                        self.eval_in_tab(id, &format!("window.__ferroxFill && __ferroxFill({arg})"));
+                    }
+                }
+            }
+            // akce z interních stránek – jen z nich, ne z cizích webů
+            "api" if is_internal(&tab_url) => self.api(&msg),
+            _ => {}
+        }
+        true
+    }
+
+    /// Stránka odeslala přihlašovací formulář → nabídnout uložení hesla.
+    fn offer_save_password(&mut self, tab_url: &str, msg: &Value) {
+        let Some(origin) = passwords::origin_of(tab_url) else { return };
+        if msg["origin"].as_str() != Some(origin.as_str()) {
+            return;
+        }
+        let username = msg["username"].as_str().unwrap_or("").trim().to_string();
+        let password = msg["password"].as_str().unwrap_or("").to_string();
+        if password.is_empty() || password.len() > 1000 {
+            return;
+        }
+        let kind = {
+            let mut d = lock(&self.store);
+            if d.settings.pw_never.contains(&origin) {
+                return;
+            }
+            let Some(vault) = d.vault.as_mut() else { return };
+            if vault.is_locked() {
+                drop(d);
+                // heslo si podržíme v paměti, po odemčení se nabídne uložení
+                self.pw_pending = Some((0, origin, username, password));
+                self.nag_locked_vault();
+                return;
+            }
+            let kind = vault.check(&origin, &username, &password);
+            if kind == passwords::SaveKind::Same {
+                vault.touch(&origin, &username, store::now());
+                return;
+            }
+            kind
+        };
+        self.next_token = self.next_token.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let id = self.next_token;
+        let host = host_of(tab_url);
+        let who = if username.is_empty() { String::new() } else { format!(" ({username})") };
+        let text = match kind {
+            passwords::SaveKind::Update => format!("Aktualizovat uložené heslo pro {host}{who}?"),
+            _ => format!("Uložit heslo pro {host}{who}?"),
+        };
+        let ask = json!({
+            "id": id.to_string(),
+            "text": text,
+            "actions": [["save", if kind == passwords::SaveKind::Update { "Aktualizovat" } else { "Uložit" }], ["never", "Nikdy pro tento web"], ["no", "Teď ne"]],
+        });
+        self.pw_pending = Some((id, origin, username, password));
+        let _ = self.ui.evaluate_script(&format!("window.rb && rb.ask({ask})"));
+    }
+
+    /// Trezor je zamčený hlavním heslem → nabídnout odemčení (max. jednou za 5 minut).
+    fn nag_locked_vault(&mut self) {
+        if self.vault_nag.is_some_and(|t| t.elapsed() < Duration::from_secs(300)) {
+            return;
+        }
+        self.vault_nag = Some(Instant::now());
+        let ask = json!({
+            "id": "vault",
+            "text": "Trezor hesel je zamčený hlavním heslem",
+            "actions": [["unlock", "Odemknout"], ["no", "Teď ne"]],
+        });
+        let _ = self.ui.evaluate_script(&format!("window.rb && rb.ask({ask})"));
+    }
+
+    /// Po odemčení / nastavení hlavního hesla obnovit stránku Hesla a dokončit čekající uložení.
+    fn after_vault_change(&mut self) {
+        if let Some(id) = self.tabs.iter().find(|t| internal_page(&t.url).as_deref() == Some("hesla")).map(|t| t.id) {
+            if let Some(tab) = self.tab(id) {
+                match &tab.view {
+                    View::System(wv) => {
+                        let _ = wv.reload();
+                    }
+                    View::Servo(wv) => wv.reload(),
+                }
+            }
+        }
+        if let Some((0, origin, username, password)) = self.pw_pending.take() {
+            let url = format!("{origin}/");
+            let msg = json!({ "origin": origin, "username": username, "password": password });
+            self.offer_save_password(&url, &msg);
+        }
+    }
+
+    fn answer_ask(&mut self, id: &str, action: &str) {
+        if id == "vault" {
+            if action == "unlock" {
+                self.open_page("hesla");
+            }
+            return;
+        }
+        let Some((pid, origin, username, password)) = self.pw_pending.take() else { return };
+        if pid.to_string() != id {
+            self.pw_pending = Some((pid, origin, username, password));
+            return;
+        }
+        let mut d = lock(&self.store);
+        match action {
+            "save" => {
+                if let Some(v) = d.vault.as_mut() {
+                    v.upsert(&origin, &username, &password, store::now());
+                }
+                drop(d);
+                self.toast("Heslo uloženo do šifrovaného trezoru");
+            }
+            "never" => {
+                d.settings.pw_never.push(origin);
+                d.save_settings();
+            }
+            _ => {}
+        }
+    }
+
+    fn eval_in_tab(&self, id: u32, js: &str) {
+        if let Some(tab) = self.tab(id) {
+            match &tab.view {
+                View::System(wv) => {
+                    let _ = wv.evaluate_script(js);
+                }
+                View::Servo(wv) => wv.evaluate_javascript(js, |_| {}),
+            }
+        }
+    }
+
+    fn api(&mut self, msg: &Value) {
+        let s = |k: &str| msg[k].as_str().unwrap_or("").to_string();
+        match msg["cmd"].as_str().unwrap_or("") {
+            "unbookmark" => {
+                let url = s("url");
+                lock(&self.store).settings.bookmarks.retain(|b| b.url != url);
+                self.save_settings();
+            }
+            "clear_history" => {
+                let mut d = lock(&self.store);
+                d.history.clear();
+                d.save_history();
+            }
+            "delete_history" => {
+                let (url, time) = (s("url"), msg["time"].as_u64().unwrap_or(0));
+                let mut d = lock(&self.store);
+                d.history.retain(|h| !(h.url == url && h.time == time));
+                d.save_history();
+            }
+            "clear_downloads" => {
+                let mut d = lock(&self.store);
+                d.downloads.retain(|x| x.state == DlState::Running);
+                d.save_downloads();
+            }
+            "open_downloads" => {
+                if let Some(dir) = dirs::download_dir() {
+                    open_path(&dir, false);
+                }
+            }
+            "open_file" | "show_file" => {
+                let id = msg["id"].as_u64().unwrap_or(0);
+                let path = lock(&self.store).downloads.iter().find(|d| d.id == id).map(|d| d.path.clone());
+                if let Some(path) = path {
+                    open_path(Path::new(&path), msg["cmd"] == "show_file");
+                }
+            }
+            "open_data_dir" => open_path(&shields::data_dir(), false),
+            "enable_shields" => {
+                self.shields.disabled_hosts.borrow_mut().remove(&s("host"));
+                self.save_settings();
+            }
+            "update_lists" => {
+                let p = self.proxy.clone();
+                std::thread::spawn(move || {
+                    if shields::download_lists() > 0 {
+                        let _ = p.send_event(UserEvent::FiltersDownloaded);
+                    }
+                });
+                self.toast("Aktualizuji filtrační seznamy…");
+            }
+            "set_default_engine" => {
+                let kind = if s("engine") == "system" { EngineKind::System } else { EngineKind::Servo };
+                lock(&self.store).settings.default_engine = kind;
+                self.save_settings();
+            }
+            "set_auto_compat" => {
+                lock(&self.store).settings.auto_compat = msg["on"].as_bool().unwrap_or(true);
+                self.save_settings();
+            }
+            "set_search" => {
+                lock(&self.store).settings.search = s("search");
+                self.save_settings();
+            }
+            "vault_unlock" => {
+                let password = zeroize::Zeroizing::new(s("password"));
+                let ok = lock(&self.store).vault.as_mut().is_some_and(|v| v.unlock(&password));
+                if ok {
+                    self.vault_used = Instant::now();
+                    self.toast("Trezor hesel odemčen");
+                    self.after_vault_change();
+                } else {
+                    self.toast("Špatné hlavní heslo");
+                }
+            }
+            "vault_lock" => {
+                if let Some(v) = lock(&self.store).vault.as_mut() {
+                    v.lock();
+                }
+                self.after_vault_change();
+            }
+            "vault_set_master" => {
+                let password = zeroize::Zeroizing::new(s("password"));
+                let ok = lock(&self.store).vault.as_mut().is_some_and(|v| v.set_master(&password));
+                self.toast(if ok { "Hlavní heslo nastaveno – trezor je chráněný Argon2id" } else { "Hlavní heslo musí mít aspoň 8 znaků" });
+                self.after_vault_change();
+            }
+            "vault_remove_master" => {
+                let password = zeroize::Zeroizing::new(s("password"));
+                let ok = lock(&self.store).vault.as_mut().is_some_and(|v| v.remove_master(&password));
+                self.toast(if ok { "Hlavní heslo zrušeno" } else { "Špatné hlavní heslo" });
+                self.after_vault_change();
+            }
+            "delete_login" => {
+                let mut d = lock(&self.store);
+                if let Some(v) = d.vault.as_mut() {
+                    v.remove(&s("origin"), &s("username"));
+                }
+            }
+            "copy" => {
+                let text = s("text");
+                match arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
+                    Ok(()) => self.toast("Zkopírováno do schránky"),
+                    Err(e) => eprintln!("[schránka] {e}"),
+                }
+            }
+            "remove_pw_never" => {
+                let origin = s("origin");
+                let mut d = lock(&self.store);
+                d.settings.pw_never.retain(|o| o != &origin);
+                d.save_settings();
+            }
+            "remove_site_engine" => {
+                lock(&self.store).settings.site_engine.remove(&s("host"));
+                self.save_settings();
+            }
+            _ => {}
+        }
+        self.push_state();
+    }
+
+    // ------------------------------------------------------------ Servo
+
+    /// Zpracuje události od Serva.
+    fn servo_events(&mut self) -> bool {
+        let Some(servo) = &self.servo else { return true };
+        servo.servo.spin_event_loop();
+        let events: Vec<SEvent> = std::mem::take(&mut *servo.queue.borrow_mut());
+        for ev in events {
+            if !self.servo_event(ev) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn servo_event(&mut self, ev: SEvent) -> bool {
+        match ev {
+            SEvent::Frame => self.needs_paint = true,
+            SEvent::Url(id, url) => {
+                self.shields.tab_host.borrow_mut().insert(id, host_of(&url));
+                if let Some(tab) = self.tab_mut(id) {
+                    tab.url = url;
+                }
+                self.push_state();
+            }
+            SEvent::Title(id, title) => {
+                let mut hist = None;
+                if let Some(tab) = self.tab_mut(id) {
+                    if !is_internal(&tab.url) && !title.trim().is_empty() {
+                        tab.title = title.clone();
+                        hist = Some(tab.url.clone());
+                    } else if let Some(page) = internal_page(&tab.url) {
+                        tab.title = page_title(&page).into();
+                    }
+                }
+                if let Some(url) = hist {
+                    lock(&self.store).update_history_title(&url, &title);
+                }
+                self.push_state();
+            }
+            SEvent::Load(id, status) => {
+                let started = matches!(status, servo::LoadStatus::Started);
+                let done = matches!(status, servo::LoadStatus::Complete | servo::LoadStatus::Stopped);
+                if let Some(tab) = self.tab_mut(id) {
+                    if started {
+                        tab.loading = true;
+                        tab.active_until = Instant::now() + Duration::from_secs(20);
+                    } else if done {
+                        tab.loading = false;
+                        tab.active_until = Instant::now() + Duration::from_secs(10);
+                    }
+                }
+                if matches!(status, servo::LoadStatus::Complete) {
+                    self.record_history(id);
+                }
+                self.push_state();
+            }
+            SEvent::History(id, back, forward) => {
+                if let Some(tab) = self.tab_mut(id) {
+                    tab.can_back = back;
+                    tab.can_forward = forward;
+                }
+                self.push_state();
+            }
+            SEvent::Cursor(cursor) => match servo_engine::cursor_icon(cursor) {
+                Some(icon) => {
+                    self.window.set_cursor_visible(true);
+                    self.window.set_cursor_icon(icon);
+                }
+                None => self.window.set_cursor_visible(false),
+            },
+            SEvent::NewWebView(_parent, request) => {
+                let id = self.next_id;
+                self.next_id += 1;
+                if let Some(servo) = &self.servo {
+                    let wv = servo.create_for_request(id, request);
+                    let size = servo.size();
+                    wv.resize(wry::dpi::PhysicalSize::new(size.width, size.height));
+                    self.add_tab(id, View::Servo(wv), "", true);
+                }
+            }
+            SEvent::Switch(id, url) => {
+                let host = host_of(&url);
+                self.switch_engine(id, &url, EngineKind::System);
+                if id == self.active {
+                    self.toast(&format!("{host} se otevřel v systémovém enginu (lepší podpora videa a aplikací)"));
+                }
+            }
+            SEvent::Download(url) => self.start_download(&url),
+            SEvent::Crashed(id, reason) => {
+                eprintln!("[servo] karta {id} spadla: {reason}");
+                let url = self.tab(id).map(|t| t.url.clone()).unwrap_or_default();
+                if !url.is_empty() && !is_internal(&url) {
+                    self.switch_engine(id, &url, EngineKind::System);
+                    self.toast("Stránka v Servu spadla – otevřel jsem ji v systémovém enginu");
+                }
+            }
+            SEvent::Control(id, control) => self.show_control(id, control),
+            SEvent::HideControl(_, _) => self.dismiss_controls(),
+            SEvent::Fullscreen(on) => {
+                if on != self.fullscreen {
+                    self.toggle_fullscreen();
+                }
+            }
+            SEvent::Closed(id) => return self.close_tab(id),
+            SEvent::Ipc(id, msg) => return self.content_message(id, &msg),
+        }
+        true
+    }
+
+    fn record_history(&mut self, id: u32) {
+        let Some(tab) = self.tab(id) else { return };
+        if is_internal(&tab.url) || !(tab.url.starts_with("http://") || tab.url.starts_with("https://")) {
+            return;
+        }
+        let (url, title) = (tab.url.clone(), tab.title.clone());
+        let mut d = lock(&self.store);
+        d.add_history(&url, if title == url { "" } else { &title });
+        d.save_history();
+    }
+
+    /// Ovládací prvky stránky: <select>, kontextové menu, dialogy, výběr souboru.
+    fn show_control(&mut self, id: u32, control: servo::EmbedderControl) {
+        use servo::{EmbedderControl as C, SimpleDialog};
+        let host = self.tab(id).map(|t| host_of(&t.url)).unwrap_or_default();
+        match control {
+            C::SelectElement(select) => {
+                // Servo pustíme hned (jinak nepřekreslí stránku) a menu vyřeší výběr samo
+                self.dismiss_controls();
+                self.next_token = self.next_token.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let token = self.next_token;
+                if let Some(Tab { view: View::Servo(wv), .. }) = self.tab(id) {
+                    let spec = servo_engine::select_spec(token, &select, wv.device_pixels_per_css_pixel().get());
+                    select.submit();
+                    // až po dokončení kliknutí na <select> (jinak ho Servo hned překreslí zpátky)
+                    wv.evaluate_javascript(format!("setTimeout(() => ({MENU_JS})({spec}), 30)"), |_| {});
+                    self.pending.insert(token, (id, PendingControl::Select));
+                    self.last_poll = Instant::now() - Duration::from_secs(1);
+                }
+            }
+            C::ContextMenu(menu) => {
+                let actions = servo_engine::context_actions(&menu);
+                self.open_menu(id, PendingControl::Context(menu, actions));
+            }
+            C::FilePicker(mut picker) => {
+                let dialog = rfd::FileDialog::new().set_title("Vybrat soubor");
+                let paths = if picker.select_directory() {
+                    dialog.pick_folder().map(|p| vec![p])
+                } else if picker.allow_select_multiple() {
+                    dialog.pick_files()
+                } else {
+                    dialog.pick_file().map(|p| vec![p])
+                };
+                match paths {
+                    Some(paths) => {
+                        picker.select(&paths);
+                        picker.submit();
+                    }
+                    None => picker.dismiss(),
+                }
+            }
+            C::SimpleDialog(dialog) => {
+                use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+                let title = if host.is_empty() { "Stránka říká".to_string() } else { format!("{host} říká") };
+                match dialog {
+                    SimpleDialog::Alert(a) => {
+                        MessageDialog::new()
+                            .set_level(MessageLevel::Info)
+                            .set_title(&title)
+                            .set_description(a.message())
+                            .set_buttons(MessageButtons::Ok)
+                            .show();
+                        a.confirm();
+                    }
+                    SimpleDialog::Confirm(c) => {
+                        let r = MessageDialog::new()
+                            .set_level(MessageLevel::Info)
+                            .set_title(&title)
+                            .set_description(c.message())
+                            .set_buttons(MessageButtons::OkCancel)
+                            .show();
+                        if matches!(r, MessageDialogResult::Ok | MessageDialogResult::Yes) {
+                            c.confirm();
+                        } else {
+                            c.dismiss();
+                        }
+                    }
+                    // vstup textu neumí nativní dialog → zrušit (stránka dostane null)
+                    SimpleDialog::Prompt(p) => p.dismiss(),
+                }
+            }
+            // barvy, nápovědy, IME: výchozí chování Serva
+            _ => {}
+        }
+    }
+
+    fn open_menu(&mut self, id: u32, control: PendingControl) {
+        self.dismiss_controls();
+        self.next_token = self.next_token.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let token = self.next_token;
+        let Some(Tab { view: View::Servo(wv), .. }) = self.tab(id) else { return };
+        let css_scale = wv.device_pixels_per_css_pixel().get();
+        let spec = servo_engine::menu_spec(token, &control, css_scale);
+        wv.evaluate_javascript(format!("({MENU_JS})({spec})"), |_| {});
+        self.pending.insert(token, (id, control));
+        self.last_poll = Instant::now() - Duration::from_secs(1);
+    }
+
+    fn resolve_menu(&mut self, token: u64, value: Option<&str>) {
+        let Some((tab, control)) = self.pending.remove(&token) else { return };
+        match control {
+            PendingControl::Select => {}
+            PendingControl::Context(menu, actions) => match value {
+                Some(v) if v.starts_with("a:") => {
+                    match v[2..].parse::<usize>().ok().and_then(|i| actions.get(i)) {
+                        Some(action) => menu.select(*action),
+                        None => menu.dismiss(),
+                    }
+                }
+                Some("x:system") => {
+                    menu.dismiss();
+                    let url = self.tab(tab).map(|t| t.url.clone()).unwrap_or_default();
+                    if !url.is_empty() && !is_internal(&url) {
+                        self.switch_engine(tab, &url, EngineKind::System);
+                    }
+                }
+                Some("x:copyurl") => {
+                    menu.dismiss();
+                    let url = self.tab(tab).map(|t| display_url(&t.url)).unwrap_or_default();
+                    let arg = serde_json::to_string(&url).unwrap_or_default();
+                    let _ = self.ui.evaluate_script(&format!("navigator.clipboard && navigator.clipboard.writeText({arg})"));
+                    self.toast("Adresa zkopírována");
+                }
+                _ => menu.dismiss(),
+            },
+        }
+    }
+
+    fn dismiss_controls(&mut self) {
+        let tabs: HashSet<u32> = self.pending.values().map(|(t, _)| *t).collect();
+        for (_, (_, control)) in self.pending.drain() {
+            match control {
+                PendingControl::Select => {}
+                PendingControl::Context(menu, _) => menu.dismiss(),
+            }
+        }
+        for id in tabs {
+            self.eval_in_tab(id, "(document.getElementById('__ferrox_menu')||{remove(){}}).remove()");
+        }
+    }
+
+    /// Vyzvedne zprávy ze stránek v Servu (window.ipc.postMessage).
+    fn poll_servo(&mut self) {
+        let now = Instant::now();
+        let fast = !self.pending.is_empty();
+        let interval = if fast { Duration::from_millis(60) } else { Duration::from_millis(250) };
+        if now.duration_since(self.last_poll) < interval {
+            return;
+        }
+        self.last_poll = now;
+        for tab in &self.tabs {
+            let View::Servo(wv) = &tab.view else { continue };
+            // aktivní karta pořád, ostatní jen chvíli po načtení
+            if tab.id != self.active && now > tab.active_until {
+                continue;
+            }
+            let (id, proxy) = (tab.id, self.proxy.clone());
+            wv.evaluate_javascript(servo_engine::POLL_JS, move |res| {
+                if let Ok(servo::JSValue::String(s)) = res {
+                    if !s.is_empty() {
+                        let _ = proxy.send_event(UserEvent::ServoIpc(id, s));
+                    }
+                }
+            });
+        }
+    }
+
+    fn next_poll(&self) -> Option<Instant> {
+        let any = self.tabs.iter().any(|t| matches!(t.view, View::Servo(_)));
+        any.then(|| self.last_poll + if self.pending.is_empty() { Duration::from_millis(250) } else { Duration::from_millis(60) })
+    }
+
+    fn paint(&mut self) {
+        if !self.needs_paint {
+            return;
+        }
+        self.needs_paint = false;
+        if let (Some(servo), Some(Tab { view: View::Servo(wv), .. })) = (&self.servo, self.active_tab()) {
+            servo.paint(wv);
+        }
+    }
+
+    fn servo_tab_active(&self) -> Option<&servo::WebView> {
+        match self.active_tab() {
+            Some(Tab { view: View::Servo(wv), .. }) => Some(wv),
+            _ => None,
+        }
+    }
+
+    /// Myš nad plochou Serva (souřadnice v pixelech plochy).
+    fn pointer(&mut self, p: Pointer) {
+        if let Pointer::Button { down: true, .. } = p {
+            if !self.pending.is_empty() {
+                // klik mimo vyskakovací menu ho zavře (menu si to hlídá samo, tohle je pojistka)
+            }
+            self.focus_content();
+        }
+        let mods = servo_engine::modifiers(self.mods);
+        // Ctrl + kolečko = zoom
+        if let Pointer::Wheel { dy, .. } = p {
+            if mods.contains(servo::Modifiers::CONTROL) {
+                self.zoom(if dy > 0.0 { 1.1 } else { 1.0 / 1.1 });
+                return;
+            }
+        }
+        // tlačítka myši Zpět/Vpřed
+        if let Pointer::Button { down: true, button: 3, .. } = p {
+            self.command("back");
+            return;
+        }
+        if let Pointer::Button { down: true, button: 4, .. } = p {
+            self.command("forward");
+            return;
+        }
+        if let (Some(wv), Some(ev)) = (self.servo_tab_active(), servo_engine::pointer_event(p, mods)) {
+            wv.notify_input_event(ev);
+        }
+    }
+
+    /// Myš z okna (tao) → do Serva, pokud je nad obsahem a aktivní karta je v Servu.
+    fn window_pointer(&mut self, kind: &str, button: u16, delta: (f64, f64)) {
+        if self.servo_tab_active().is_none() || cfg!(target_os = "linux") {
+            return; // na Linuxu chodí myš přímo z GTK plochy (viz main)
+        }
+        let s = self.scale();
+        let (x, y) = (self.mouse.0, self.mouse.1 - self.top() * s);
+        if y < 0.0 {
+            return;
+        }
+        let (x, y) = (x as f32, y as f32);
+        let p = match kind {
+            "move" => Pointer::Move(x, y),
+            "down" => Pointer::Button { down: true, button, x, y },
+            "up" => Pointer::Button { down: false, button, x, y },
+            _ => Pointer::Wheel { dx: delta.0, dy: delta.1, x, y },
+        };
+        self.pointer(p);
+    }
+
+    fn key(&mut self, ev: &tao::event::KeyEvent) -> bool {
+        if self.servo_tab_active().is_none() || !self.content_focused {
+            return true;
+        }
+        if ev.state == ElementState::Pressed {
+            if let Some(cmd) = shortcut(ev, self.mods) {
+                return self.command(cmd);
+            }
+        }
+        let mods = servo_engine::modifiers(self.mods);
+        let input = servo_engine::key_event(ev, mods);
+        if let Some(wv) = self.servo_tab_active() {
+            wv.notify_input_event(input);
+        }
+        true
+    }
+
+    // ------------------------------------------------------------ stahování
+
+    fn start_download(&mut self, url: &str) {
+        let Some(dir) = dirs::download_dir().or_else(|| dirs::home_dir().map(|h| h.join("Downloads"))) else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(&dir);
+        let name = file_name_from_url(url);
+        let path = unique_path(&dir, &name);
+        let id = {
+            let mut d = lock(&self.store);
+            let id = d.next_download;
+            d.next_download += 1;
+            d.downloads.push(Download {
+                id,
+                url: url.into(),
+                file: path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or(name),
+                path: path.display().to_string(),
+                state: DlState::Running,
+                received: 0,
+                total: 0,
+                time: store::now(),
+            });
+            d.save_downloads();
+            id
+        };
+        self.toast(&format!("Stahuji {}", path.file_name().map(|f| f.to_string_lossy()).unwrap_or_default()));
+        let (url, proxy) = (url.to_string(), self.proxy.clone());
+        std::thread::spawn(move || {
+            let ok = download_to(&url, &path, |got, total| {
+                let _ = proxy.send_event(UserEvent::DlProgress(id, got, total));
+            });
+            if !ok {
+                let _ = std::fs::remove_file(&path);
+            }
+            let _ = proxy.send_event(UserEvent::DlDone(id, ok));
+        });
+        self.push_state();
+    }
+
+    // ------------------------------------------------------------ hlavní zpracování událostí
+
+    /// Zpracuje událost. Vrací `false` = ukončit aplikaci.
+    fn handle(&mut self, event: UserEvent) -> bool {
+        match event {
+            UserEvent::Ui(body) => {
+                let Ok(msg) = serde_json::from_str::<Value>(&body) else {
+                    return true;
+                };
+                let cmd = msg["cmd"].as_str().unwrap_or("");
+                match cmd {
+                    "ready" => self.push_state(),
+                    "navigate" => {
+                        if let Some(input) = msg["input"].as_str() {
+                            self.navigate(input);
+                        }
+                    }
+                    "switch" => {
+                        if let Some(id) = msg["id"].as_u64() {
+                            self.switch_tab(id as u32);
+                        }
+                    }
+                    "closetab" => {
+                        let id = msg["id"].as_u64().map(|i| i as u32).unwrap_or(self.active);
+                        return self.close_tab(id);
+                    }
+                    "key" => return self.command(msg["k"].as_str().unwrap_or("")),
+                    "ask" => {
+                        let (id, action) = (msg["id"].as_str().unwrap_or(""), msg["action"].as_str().unwrap_or(""));
+                        self.answer_ask(id, action);
+                    }
+                    other => return self.command(other),
+                }
+            }
+
+            UserEvent::Content(id, body) => return self.content_message(id, &body),
+
+            UserEvent::ServoIpc(id, body) => {
+                let msgs: Vec<String> = serde_json::from_str(&body).unwrap_or_default();
+                for m in msgs {
+                    if !self.content_message(id, &m) {
+                        return false;
+                    }
+                }
+            }
+
+            UserEvent::PageLoad(id, started, url) => {
+                let host = host_of(&url);
+                self.shields.tab_host.borrow_mut().insert(id, host);
+                if let Some(tab) = self.tab_mut(id) {
+                    tab.loading = started;
+                    tab.url = url.clone();
+                    if let Some(page) = internal_page(&url) {
+                        tab.title = page_title(&page).into();
+                    } else if started && tab.title.is_empty() {
+                        tab.title = url;
+                    }
+                }
+                if !started {
+                    self.record_history(id);
+                }
+                self.push_state();
+            }
+
+            UserEvent::Title(id, title) => {
+                let mut hist = None;
+                if let Some(tab) = self.tab_mut(id) {
+                    if !is_internal(&tab.url) && !title.trim().is_empty() {
+                        tab.title = title.clone();
+                        hist = Some(tab.url.clone());
+                    }
+                }
+                if let Some(url) = hist {
+                    lock(&self.store).update_history_title(&url, &title);
+                }
+                self.push_state();
+            }
+
+            UserEvent::OpenTab(url) => self.new_tab(&url, true),
+
+            UserEvent::FiltersDownloaded => {
+                let lists = shields::load_cached_lists();
+                *self.shields.engine.borrow_mut() = Some(shields::build_engine(&lists));
+                eprintln!("[štíty] aktualizováno, načteno {} seznamů", lists.len());
+                #[cfg(not(windows))]
+                spawn_content_rules(self.proxy.clone());
+            }
+
+            UserEvent::BlockerReady => {
+                if let Some(url) = self.pending_start.take() {
+                    self.new_tab(&url, true);
+                }
+            }
+
+            UserEvent::ContentRules(_json) => {
+                #[cfg(not(windows))]
+                self.blocker.compile(_json);
+            }
+
+            UserEvent::ServoWake => return self.servo_events(),
+
+            UserEvent::SysDownloadStarted(url, path) => {
+                let mut d = lock(&self.store);
+                let id = d.next_download;
+                d.next_download += 1;
+                let file = Path::new(&path).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+                d.downloads.push(Download {
+                    id,
+                    url,
+                    file: file.clone(),
+                    path,
+                    state: DlState::Running,
+                    received: 0,
+                    total: 0,
+                    time: store::now(),
+                });
+                d.save_downloads();
+                drop(d);
+                self.toast(&format!("Stahuji {file}"));
+                self.push_state();
+            }
+
+            UserEvent::SysDownloadDone(url, path, ok) => {
+                let mut d = lock(&self.store);
+                if let Some(dl) = d.downloads.iter_mut().rev().find(|x| x.url == url && x.state == DlState::Running) {
+                    dl.state = if ok { DlState::Done } else { DlState::Failed };
+                    if let Some(p) = path {
+                        dl.path = p;
+                    }
+                    dl.received = std::fs::metadata(&dl.path).map(|m| m.len()).unwrap_or(0);
+                    dl.total = dl.received;
+                }
+                d.save_downloads();
+                drop(d);
+                self.toast(if ok { "Stahování dokončeno" } else { "Stahování se nepovedlo" });
+                self.push_state();
+            }
+
+            UserEvent::DlProgress(id, got, total) => {
+                if let Some(dl) = lock(&self.store).downloads.iter_mut().find(|d| d.id == id) {
+                    dl.received = got;
+                    dl.total = total;
+                }
+            }
+
+            UserEvent::DlDone(id, ok) => {
+                let file = {
+                    let mut d = lock(&self.store);
+                    let file = d.downloads.iter_mut().find(|x| x.id == id).map(|dl| {
+                        dl.state = if ok { DlState::Done } else { DlState::Failed };
+                        if ok {
+                            dl.total = dl.received.max(dl.total);
+                        }
+                        dl.file.clone()
+                    });
+                    d.save_downloads();
+                    file.unwrap_or_default()
+                };
+                self.toast(&if ok { format!("Staženo: {file}") } else { format!("Stažení selhalo: {file}") });
+                self.push_state();
+            }
+        }
+        true
+    }
+}
+
+// ---------------------------------------------------------------- pomocné funkce
+
+fn page_title(page: &str) -> &'static str {
+    match page {
+        "historie" => "Historie",
+        "stazene" => "Stažené soubory",
+        "stity" => "Štíty",
+        "nastaveni" => "Nastavení",
+        "hesla" => "Hesla",
+        _ => "Nová karta",
+    }
+}
+
+/// Klávesové zkratky prohlížeče, když je fokus ve stránce v Servu.
+fn shortcut(ev: &tao::event::KeyEvent, mods: ModifiersState) -> Option<&'static str> {
+    use tao::keyboard::Key;
+    let ctrl = mods.control_key() || mods.super_key();
+    let alt = mods.alt_key();
+    let ch = match &ev.logical_key {
+        Key::Character(c) => c.to_lowercase(),
+        _ => String::new(),
+    };
+    Some(match (&ev.logical_key, ctrl, alt) {
+        (_, true, false) if ch == "t" => "newtab",
+        (_, true, false) if ch == "w" => "closetab",
+        (_, true, false) if ch == "l" => "focusurl",
+        (_, true, false) if ch == "r" => "reload",
+        (_, true, false) if ch == "d" => "bookmark",
+        (_, true, false) if ch == "h" => "history",
+        (_, true, false) if ch == "j" => "downloads",
+        (_, true, false) if ch == "+" || ch == "=" => "zoomin",
+        (_, true, false) if ch == "-" => "zoomout",
+        (_, true, false) if ch == "0" => "zoomreset",
+        (Key::Tab, true, false) => {
+            if mods.shift_key() { "prevtab" } else { "nexttab" }
+        }
+        (Key::PageUp, true, false) => "prevtab",
+        (Key::PageDown, true, false) => "nexttab",
+        (Key::ArrowLeft, false, true) => "back",
+        (Key::ArrowRight, false, true) => "forward",
+        (Key::Home, false, true) => "home",
+        (Key::F5, false, false) => "reload",
+        (Key::F11, false, false) => "fullscreen",
+        (Key::F12, false, false) => "devtools",
+        (Key::BrowserBack, _, _) => "back",
+        (Key::BrowserForward, _, _) => "forward",
+        _ => return None,
+    })
+}
+
+/// Z textu v adresním řádku udělá URL (adresa → https://…, jinak hledání).
+fn resolve_input(input: &str, search: &str) -> String {
+    let s = input.trim();
+    let lower = s.to_lowercase();
+    let schemes = ["http://", "https://", "file://", "about:", "view-source:", "data:", "ferrox:"];
+    if schemes.iter().any(|p| lower.starts_with(p)) {
+        return s.to_string();
+    }
+    if lower.starts_with("localhost") || lower.starts_with("127.0.0.1") {
+        return format!("http://{s}");
+    }
+    let host = s.split(['/', '?', '#']).next().unwrap_or("");
+    let tld = host.rsplit('.').next().unwrap_or("");
+    let looks_like_domain = !s.contains(' ')
+        && host.contains('.')
+        && !host.starts_with('.')
+        && tld.len() >= 2
+        && tld.chars().any(|c| c.is_ascii_alphabetic())
+        && tld.chars().all(|c| c.is_ascii_alphanumeric() || c == ':' || c == '-');
+    if looks_like_domain {
+        format!("https://{s}")
+    } else {
+        format!("{search}{}", url_encode(s))
+    }
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3);
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(b) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn file_name_from_url(url: &str) -> String {
+    let path = url.split(['?', '#']).next().unwrap_or("");
+    let raw = path.rsplit('/').next().unwrap_or("");
+    let name: String = percent_decode(raw)
+        .chars()
+        .map(|c| if "\\/:*?\"<>|".contains(c) || c.is_control() { '_' } else { c })
+        .collect();
+    let name = name.trim().trim_matches('.').to_string();
+    if name.is_empty() { "stazeny-soubor".into() } else { name }
+}
+
+/// `soubor.zip` → `soubor (1).zip`, pokud už existuje.
+fn unique_path(dir: &Path, name: &str) -> PathBuf {
+    let first = dir.join(name);
+    if !first.exists() {
+        return first;
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+        _ => (name.to_string(), String::new()),
+    };
+    (1..10_000)
+        .map(|i| dir.join(format!("{stem} ({i}){ext}")))
+        .find(|p| !p.exists())
+        .unwrap_or(first)
+}
+
+/// Stáhne soubor (vedlejší vlákno). `progress(staženo, celkem)` se volá max. 4× za sekundu.
+fn download_to(url: &str, path: &Path, progress: impl Fn(u64, u64)) -> bool {
+    use std::io::{Read, Write};
+    let resp = match ureq::get(url).header("User-Agent", "Mozilla/5.0 Ferrox/0.2").call() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("[stahování] {url}: {e}");
+            return false;
+        }
+    };
+    let total = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let Ok(mut file) = std::fs::File::create(path) else { return false };
+    let mut reader = resp.into_body().into_with_config().limit(u64::MAX).reader();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut got = 0u64;
+    let mut last = Instant::now();
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if file.write_all(&buf[..n]).is_err() {
+                    return false;
+                }
+                got += n as u64;
+                if last.elapsed() > Duration::from_millis(250) {
+                    progress(got, total);
+                    last = Instant::now();
+                }
+            }
+            Err(e) => {
+                eprintln!("[stahování] {url}: {e}");
+                return false;
+            }
+        }
+    }
+    progress(got, total.max(got));
+    true
+}
+
+/// Otevře soubor/složku v systému (`reveal` = ukázat soubor ve složce).
+fn open_path(path: &Path, reveal: bool) {
+    use std::process::Command;
+    let result = if cfg!(windows) {
+        if reveal {
+            Command::new("explorer").arg(format!("/select,{}", path.display())).spawn()
+        } else {
+            Command::new("explorer").arg(path).spawn()
+        }
+    } else if cfg!(target_os = "macos") {
+        let mut c = Command::new("open");
+        if reveal {
+            c.arg("-R");
+        }
+        c.arg(path).spawn()
+    } else {
+        let target = if reveal { path.parent().unwrap_or(path) } else { path };
+        Command::new("xdg-open").arg(target).spawn()
+    };
+    if let Err(e) = result {
+        eprintln!("Nepodařilo se otevřít {}: {e}", path.display());
+    }
+}
+
+/// Linux/macOS: převod seznamů na content-blocker pravidla trvá chvilku → vedlejší vlákno.
+#[cfg(not(windows))]
+fn spawn_content_rules(proxy: EventLoopProxy<UserEvent>) {
+    std::thread::spawn(move || {
+        if let Some(json) = shields::build_content_rules(&shields::load_cached_lists()) {
+            let _ = proxy.send_event(UserEvent::ContentRules(json));
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn mac_menu() -> muda::Menu {
+    use muda::{Menu, PredefinedMenuItem as P, Submenu};
+    let menu = Menu::new();
+    let app = Submenu::new("Ferrox", true);
+    let _ = app.append_items(&[
+        &P::about(None, None),
+        &P::separator(),
+        &P::hide(None),
+        &P::hide_others(None),
+        &P::show_all(None),
+        &P::separator(),
+        &P::quit(None),
+    ]);
+    let edit = Submenu::new("Úpravy", true);
+    let _ = edit.append_items(&[
+        &P::undo(None),
+        &P::redo(None),
+        &P::separator(),
+        &P::cut(None),
+        &P::copy(None),
+        &P::paste(None),
+        &P::select_all(None),
+    ]);
+    let window = Submenu::new("Okno", true);
+    let _ = window.append_items(&[&P::minimize(None), &P::fullscreen(None)]);
+    let _ = menu.append_items(&[&app, &edit, &window]);
+    menu.init_for_nsapp();
+    menu
+}
+
+/// Linux: myš nad plochou Serva chodí přímo z GTK (souřadnice v logických px plochy).
+#[cfg(target_os = "linux")]
+fn connect_linux_pointer(area: &gtk::DrawingArea, queue: Rc<RefCell<Vec<Pointer>>>, proxy: EventLoopProxy<UserEvent>) {
+    use gtk::{gdk, glib::Propagation, prelude::*};
+    area.add_events(
+        gdk::EventMask::BUTTON_PRESS_MASK
+            | gdk::EventMask::BUTTON_RELEASE_MASK
+            | gdk::EventMask::POINTER_MOTION_MASK
+            | gdk::EventMask::SCROLL_MASK
+            | gdk::EventMask::SMOOTH_SCROLL_MASK
+            | gdk::EventMask::LEAVE_NOTIFY_MASK,
+    );
+    let push = {
+        let queue = queue.clone();
+        move |p: Pointer| {
+            queue.borrow_mut().push(p);
+            let _ = proxy.send_event(UserEvent::ServoWake);
+        }
+    };
+    let scale = |w: &gtk::DrawingArea| w.scale_factor() as f64;
+    let p = push.clone();
+    area.connect_motion_notify_event(move |w, e| {
+        let (x, y) = e.position();
+        let s = scale(w);
+        p(Pointer::Move((x * s) as f32, (y * s) as f32));
+        Propagation::Stop
+    });
+    let p = push.clone();
+    area.connect_button_press_event(move |w, e| {
+        if e.event_type() != gdk::EventType::ButtonPress {
+            return Propagation::Stop; // dvojklik si Servo pozná samo
+        }
+        let (x, y) = e.position();
+        let s = scale(w);
+        let button = match e.button() {
+            1 => 0,
+            2 => 1,
+            3 => 2,
+            8 => 3,
+            9 => 4,
+            n => n as u16,
+        };
+        p(Pointer::Button { down: true, button, x: (x * s) as f32, y: (y * s) as f32 });
+        Propagation::Stop
+    });
+    let p = push.clone();
+    area.connect_button_release_event(move |w, e| {
+        let (x, y) = e.position();
+        let s = scale(w);
+        let button = match e.button() {
+            1 => 0,
+            2 => 1,
+            3 => 2,
+            8 => 3,
+            9 => 4,
+            n => n as u16,
+        };
+        p(Pointer::Button { down: false, button, x: (x * s) as f32, y: (y * s) as f32 });
+        Propagation::Stop
+    });
+    let p = push.clone();
+    area.connect_scroll_event(move |w, e| {
+        let (x, y) = e.position();
+        let s = scale(w);
+        const LINE: f64 = 60.0;
+        let (dx, dy) = match e.direction() {
+            gdk::ScrollDirection::Up => (0.0, LINE),
+            gdk::ScrollDirection::Down => (0.0, -LINE),
+            gdk::ScrollDirection::Left => (LINE, 0.0),
+            gdk::ScrollDirection::Right => (-LINE, 0.0),
+            _ => {
+                let (dx, dy) = e.delta();
+                (-dx * LINE, -dy * LINE)
+            }
+        };
+        p(Pointer::Wheel { dx, dy, x: (x * s) as f32, y: (y * s) as f32 });
+        Propagation::Stop
+    });
+    let p = push;
+    area.connect_leave_notify_event(move |_, _| {
+        p(Pointer::Leave);
+        Propagation::Proceed
+    });
+}
+
+// ---------------------------------------------------------------- main
+
+fn main() -> wry::Result<()> {
+    // Linux: Servo kreslí do X11 okna → i na Waylandu poběžíme přes XWayland
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("GDK_BACKEND").is_none() {
+        // SAFETY: ještě neběží žádná další vlákna
+        unsafe { std::env::set_var("GDK_BACKEND", "x11") };
+    }
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    let data = store::load();
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+
+    let window = WindowBuilder::new()
+        .with_title("Ferrox")
+        .with_theme(Some(Theme::Dark))
+        .with_inner_size(LogicalSize::new(1280.0, 820.0))
+        .with_min_inner_size(LogicalSize::new(480.0, 320.0))
+        .with_window_icon(Icon::from_rgba(include_bytes!("../assets/icon64.rgba").to_vec(), 64, 64).ok())
+        .build(&event_loop)
+        .expect("nepodařilo se vytvořit okno");
+
+    // --- štíty: engine z uložených seznamů, aktualizace na pozadí
+    let total_blocked = Arc::new(AtomicU64::new(data.settings.total_blocked));
+    let disabled: HashSet<String> = data.settings.shields_disabled.iter().cloned().collect();
+    let shields = Rc::new(Shields::new(disabled, total_blocked.clone()));
+    *shields.domains.borrow_mut() = data.settings.blocked_domains.clone();
+    *shields.engine.borrow_mut() = Some(shields::build_engine(&shields::load_cached_lists()));
+    let store: Store = Arc::new(Mutex::new(data));
+
+    if shields::lists_need_update() {
+        let p = proxy.clone();
+        std::thread::spawn(move || {
+            if shields::download_lists() > 0 {
+                let _ = p.send_event(UserEvent::FiltersDownloaded);
+            }
+        });
+    }
+
+    // --- horní lišta
+    let scale = window.scale_factor();
+    let size = window.inner_size().to_logical::<f64>(scale);
+    let mut web_context = WebContext::new(Some(shields::data_dir().join("WebView2")));
+    let p_ui = proxy.clone();
+    let ui = WebViewBuilder::new_with_web_context(&mut web_context)
+        .with_bounds(Rect {
+            position: LogicalPosition::new(0.0, 0.0).into(),
+            size: WryLogicalSize::new(size.width, UI_HEIGHT).into(),
+        })
+        .with_html(UI_HTML)
+        .with_background_color((13, 13, 17, 255))
+        .with_devtools(cfg!(debug_assertions))
+        .with_hotkeys_zoom(false)
+        .with_ipc_handler(move |req: Request<String>| {
+            let _ = p_ui.send_event(UserEvent::Ui(req.into_body()));
+        });
+
+    #[cfg(target_os = "linux")]
+    let fixed = {
+        use gtk::prelude::*;
+        use tao::platform::unix::WindowExtUnix;
+        let fixed = gtk::Fixed::new();
+        let vbox = window.default_vbox().expect("GTK okno");
+        vbox.pack_start(&fixed, true, true, 0);
+        fixed.show_all();
+        fixed
+    };
+    #[cfg(target_os = "linux")]
+    let ui = {
+        use wry::WebViewBuilderExtUnix;
+        ui.build_gtk(&fixed)?
+    };
+    #[cfg(not(target_os = "linux"))]
+    let ui = ui.build_as_child(&window)?;
+
+    // --- vlastní engine Servo
+    let content = LRect { x: 0.0, y: UI_HEIGHT, w: size.width, h: (size.height - UI_HEIGHT).max(1.0) };
+    let content_px = PhysicalSize::new((content.w * scale) as u32, (content.h * scale) as u32);
+    let pointer_queue: Rc<RefCell<Vec<Pointer>>> = Rc::new(RefCell::new(Vec::new()));
+    let servo_disabled = std::env::var_os("FERROX_NO_SERVO").is_some();
+
+    #[cfg(target_os = "linux")]
+    let surface = if servo_disabled { None } else { surface::create_in(&fixed, content) };
+    #[cfg(not(target_os = "linux"))]
+    let surface = if servo_disabled { None } else { surface::create(&window, content, scale) };
+
+    let servo = surface.and_then(|s| {
+        #[cfg(target_os = "linux")]
+        connect_linux_pointer(&s.area, pointer_queue.clone(), proxy.clone());
+        ServoEngine::new(s, content_px, scale, proxy.clone(), shields.clone(), store.clone(), CONTENT_JS)
+    });
+    if let Some(servo) = &servo {
+        servo.surface.set_visible(false);
+        lock(&store).servo_available = true;
+        eprintln!("[servo] engine Servo běží");
+    } else {
+        eprintln!("[servo] Servo není k dispozici – vše poběží v systémovém enginu");
+    }
+
+    #[cfg(not(windows))]
+    let blocker = {
+        let blocker = cb_block::ContentBlocker::new();
+        let p = proxy.clone();
+        let ready = proxy.clone();
+        blocker.load_cached(move |found| {
+            if !found {
+                spawn_content_rules(p);
+            }
+            let _ = ready.send_event(UserEvent::BlockerReady);
+        });
+        // pojistka: nejpozději za 1,5 s se první stránka otevře i tak
+        let p = proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            let _ = p.send_event(UserEvent::BlockerReady);
+        });
+        blocker
+    };
+
+    let mut browser = Browser {
+        window,
+        web_context,
+        ui,
+        tabs: Vec::new(),
+        active: 0,
+        next_id: 1,
+        fullscreen: false,
+        shields,
+        store,
+        total_blocked,
+        proxy,
+        servo,
+        mouse: (0.0, 0.0),
+        mods: ModifiersState::empty(),
+        content_focused: false,
+        needs_paint: false,
+        pointer_queue,
+        pending: HashMap::new(),
+        next_token: 0x1234_5678_9abc_def0 ^ store::now(),
+        last_poll: Instant::now(),
+        pw_pending: None,
+        vault_used: Instant::now(),
+        vault_nag: None,
+        #[cfg(not(windows))]
+        blocker,
+        pending_start: None,
+        #[cfg(target_os = "linux")]
+        fixed,
+        #[cfg(target_os = "macos")]
+        _menu: mac_menu(),
+    };
+
+    // URL z příkazové řádky (např. `ferrox.exe https://seznam.cz`), jinak Nová karta
+    // (když je Ferrox výchozí prohlížeč, systém sem pošle odkaz nebo cestu k .html souboru)
+    let search = lock(&browser.store).search_url();
+    let start = std::env::args().skip(1).find(|a| !a.starts_with("--")).map(|a| {
+        let path = Path::new(&a);
+        if path.is_file() {
+            let abs = path.canonicalize().unwrap_or(path.to_path_buf());
+            let s = abs.to_string_lossy().replace('\\', "/");
+            format!("file:///{}", s.trim_start_matches("//?/").trim_start_matches('/'))
+        } else {
+            resolve_input(&a, search)
+        }
+    });
+    let start = start.unwrap_or_else(|| "ferrox://newtab".to_string());
+    // systémový engine na Linuxu/macOS čeká na pravidla adblocku; Servo blokuje samo
+    if cfg!(windows) || browser.route(&start) == EngineKind::Servo {
+        browser.new_tab(&start, true);
+    } else {
+        browser.pending_start = Some(start);
+    }
+
+    event_loop.run(move |event, _target, control_flow| {
+        let mut keep = true;
+        match event {
+            Event::WindowEvent { event, .. } => match event {
+                WindowEvent::CloseRequested => keep = false,
+                WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                    let scale = browser.scale();
+                    if let Some(servo) = &mut browser.servo {
+                        if (servo.scale as f64 - scale).abs() > f64::EPSILON {
+                            let views: Vec<&servo::WebView> = browser
+                                .tabs
+                                .iter()
+                                .filter_map(|t| match &t.view {
+                                    View::Servo(wv) => Some(wv),
+                                    _ => None,
+                                })
+                                .collect();
+                            servo.set_scale(scale, &views);
+                        }
+                    }
+                    browser.layout();
+                }
+                WindowEvent::ModifiersChanged(m) => browser.mods = m,
+                WindowEvent::CursorMoved { position, .. } => {
+                    browser.mouse = (position.x, position.y);
+                    browser.window_pointer("move", 0, (0.0, 0.0));
+                }
+                WindowEvent::MouseInput { state, button, .. } => {
+                    let b = match button {
+                        MouseButton::Left => 0,
+                        MouseButton::Middle => 1,
+                        MouseButton::Right => 2,
+                        MouseButton::Other(n) => n,
+                        _ => 0,
+                    };
+                    let kind = if state == ElementState::Pressed { "down" } else { "up" };
+                    browser.window_pointer(kind, b, (0.0, 0.0));
+                }
+                WindowEvent::MouseWheel { delta, .. } => {
+                    let (dx, dy) = match delta {
+                        MouseScrollDelta::LineDelta(x, y) => (x as f64 * 60.0, y as f64 * 60.0),
+                        MouseScrollDelta::PixelDelta(p) => (p.x, p.y),
+                        _ => (0.0, 0.0),
+                    };
+                    browser.window_pointer("wheel", 0, (dx, dy));
+                }
+                WindowEvent::KeyboardInput { event, .. } => keep = browser.key(&event),
+                _ => {}
+            },
+            // macOS: odkazy/soubory otevřené z jiných aplikací (výchozí prohlížeč)
+            Event::Opened { urls } => {
+                for url in urls {
+                    if browser.pending_start.is_some() {
+                        browser.pending_start = Some(url.to_string());
+                    } else {
+                        browser.new_tab(url.as_str(), true);
+                    }
+                }
+            }
+            Event::UserEvent(ev) => keep = browser.handle(ev),
+            Event::MainEventsCleared => {
+                // Linux: myš z GTK plochy
+                let pointers: Vec<Pointer> = std::mem::take(&mut *browser.pointer_queue.borrow_mut());
+                for p in pointers {
+                    browser.pointer(p);
+                }
+                if browser.servo.is_some() {
+                    keep = browser.servo_events();
+                    browser.poll_servo();
+                    browser.paint();
+                }
+                // trezor s hlavním heslem se po 15 minutách nečinnosti sám zamkne
+                if browser.vault_used.elapsed() > Duration::from_secs(15 * 60) {
+                    browser.vault_used = Instant::now();
+                    if let Some(v) = lock(&browser.store).vault.as_mut() {
+                        if v.has_master() && !v.is_locked() {
+                            v.lock();
+                            eprintln!("[hesla] trezor zamčen po nečinnosti");
+                        }
+                    }
+                }
+                // počítadlo zablokovaných se mění z handleru požadavků → překreslit lištu
+                if browser.shields.dirty.replace(false) {
+                    browser.push_state();
+                }
+            }
+            _ => {}
+        }
+        if !keep {
+            browser.save_settings();
+            *control_flow = ControlFlow::Exit;
+            return;
+        }
+        *control_flow = match browser.next_poll() {
+            Some(t) => ControlFlow::WaitUntil(t.max(Instant::now() + Duration::from_millis(5))),
+            None => ControlFlow::Wait,
+        };
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const G: &str = "https://www.google.com/search?q=";
+
+    #[test]
+    fn adresni_radek() {
+        assert_eq!(resolve_input("seznam.cz", G), "https://seznam.cz");
+        assert_eq!(resolve_input("dudaondrej.eu/maturita", G), "https://dudaondrej.eu/maturita");
+        assert_eq!(resolve_input("https://qrstv.eu", G), "https://qrstv.eu");
+        assert_eq!(resolve_input("localhost:5173", G), "http://localhost:5173");
+        assert_eq!(resolve_input("rust borrow checker", G), "https://www.google.com/search?q=rust+borrow+checker");
+        assert_eq!(resolve_input("3.14", G), "https://www.google.com/search?q=3.14");
+        assert_eq!(resolve_input("čeština", G), "https://www.google.com/search?q=%C4%8De%C5%A1tina");
+        assert_eq!(resolve_input("ferrox://historie", G), "ferrox://historie");
+        assert_eq!(resolve_input("hledej", "https://search.seznam.cz/?q="), "https://search.seznam.cz/?q=hledej");
+    }
+
+    #[test]
+    fn jmena_souboru() {
+        assert_eq!(file_name_from_url("https://x.cz/a/Ferrox%20Setup.exe?x=1"), "Ferrox Setup.exe");
+        assert_eq!(file_name_from_url("https://x.cz/"), "stazeny-soubor");
+        assert_eq!(file_name_from_url("https://x.cz/a%2Fb.zip"), "a_b.zip");
+    }
+
+    #[test]
+    fn interni_adresy_pro_engine() {
+        assert_eq!(Browser::real_url("ferrox://historie", EngineKind::Servo), "https://ferrox.internal/historie");
+        assert!(Browser::real_url("ferrox://historie", EngineKind::System).ends_with("historie"));
+        assert_eq!(Browser::real_url("https://seznam.cz", EngineKind::Servo), "https://seznam.cz");
+    }
+}

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Ferrox
+GenericName=Webový prohlížeč
+Comment=Prohlížeč s vlastním enginem Servo, trezorem hesel a blokováním reklam
+Exec=ferrox %U
+Icon=ferrox
+Terminal=false
+Categories=Network;WebBrowser;
+MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;
+StartupWMClass=ferrox
+Keywords=browser;web;internet;adblock;

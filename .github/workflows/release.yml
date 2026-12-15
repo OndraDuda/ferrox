@@ -1,0 +1,105 @@
+# Sestaví Ferrox pro Windows, macOS a Linux a nahraje instalačky do GitHub Release.
+# Spuštění: pushni tag (např. `git tag v0.2.0 && git push --tags`)
+#           nebo ručně v záložce Actions → "Build & Release" → Run workflow.
+#
+# Výsledek (vždy stejné názvy, takže odkazy na webu se nemění):
+#   Ferrox-Setup.exe          – Windows 10/11 (instalátor)
+#   Ferrox-macOS.dmg          – macOS 11+ (Apple Silicon i Intel)
+#   Ferrox-x86_64.AppImage    – Linux (Ubuntu, Mint, Fedora, Debian, Arch…)
+name: Build & Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: ilammy/setup-nasm@v1
+      - name: Build (Servo je velký – první sestavení trvá ~40 min)
+        run: cargo build --release
+      - name: Instalátor (NSIS)
+        shell: pwsh
+        run: |
+          $dll = Get-ChildItem target/release/build -Recurse -Filter WebView2Loader.dll |
+                 Where-Object { $_.FullName -like '*\x64\*' } | Select-Object -First 1
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) { choco install nsis -y }
+          $env:PATH += ";C:\Program Files (x86)\NSIS"
+          New-Item -ItemType Directory -Force dist | Out-Null
+          makensis "-DVERSION=$ver" "-DSOURCE_DLL=$($dll.FullName)" "-DVCRT_DIR=$env:WINDIR\System32" packaging/windows/installer.nsi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/Ferrox-Setup.exe
+
+  linux:
+    # 22.04 = starší glibc → AppImage poběží na víc distribucích
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Závislosti
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libegl1-mesa-dev libgles2-mesa-dev \
+            libx11-dev libxkbcommon-dev libfontconfig1-dev libfreetype6-dev libharfbuzz-dev libudev-dev \
+            libdbus-1-dev liblzma-dev libunwind-dev llvm-dev libclang-dev m4 gperf squashfs-tools \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+      - name: AppImage
+        run: sh packaging/linux/build-appimage.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/Ferrox-x86_64.AppImage
+
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: .app + .dmg (Apple Silicon + Intel)
+        run: sh packaging/macos/build-macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/Ferrox-macOS.dmg
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [windows, linux, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Kontrolní součty
+        run: cd dist && sha256sum Ferrox-* > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: Ferrox ${{ github.ref_name }}
+          files: |
+            dist/Ferrox-Setup.exe
+            dist/Ferrox-macOS.dmg
+            dist/Ferrox-x86_64.AppImage
+            dist/SHA256SUMS.txt

@@ -1,0 +1,484 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<title>Ferrox</title>
+<style>
+  :root {
+    --font: "DM Sans", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+    --font-display: "Space Grotesk", "Segoe UI", system-ui, sans-serif;
+    --bg: #0b0b0f;
+    --panel: rgba(255, 255, 255, .035);
+    --panel-2: rgba(255, 255, 255, .06);
+    --line: rgba(255, 255, 255, .08);
+    --line-2: rgba(255, 255, 255, .14);
+    --text: #f2f0ee;
+    --muted: #9c99a4;
+    --dim: #66636e;
+    --acc: #ff6a3d;
+    --acc-soft: #ffa070;
+    --acc-rgb: 255, 106, 61;
+    --ok: #4ade80;
+    --bad: #f87171;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html { background: var(--bg); }
+  body {
+    min-height: 100vh; color: var(--text); font: 15px/1.55 var(--font);
+    background:
+      radial-gradient(900px 320px at 8% -120px, rgba(var(--acc-rgb), .16), transparent 70%),
+      radial-gradient(700px 300px at 100% 0, rgba(124, 92, 255, .10), transparent 70%),
+      var(--bg);
+  }
+  a { color: inherit; }
+  button, input, select { font: inherit; color: inherit; }
+  ::selection { background: var(--acc); color: #1a0a04; }
+
+  .wrap { max-width: 980px; margin: 0 auto; padding: 28px 28px 60px; }
+  header { display: flex; align-items: center; gap: 14px; margin-bottom: 26px; }
+  header .mark { width: 34px; height: 34px; filter: drop-shadow(0 6px 16px rgba(var(--acc-rgb), .5)); }
+  header h1 { font: 700 26px var(--font-display); letter-spacing: -.02em; }
+  header .sub { color: var(--muted); font-size: 13.5px; }
+  nav.tabs { margin-left: auto; display: flex; gap: 4px; padding: 4px; border-radius: 12px; background: var(--panel); border: 1px solid var(--line); }
+  nav.tabs a {
+    padding: 6px 12px; border-radius: 8px; text-decoration: none; color: var(--muted); font-size: 13.5px; font-weight: 500;
+  }
+  nav.tabs a:hover { color: var(--text); background: var(--panel-2); }
+  nav.tabs a.on { color: #1a0a04; background: linear-gradient(135deg, var(--acc-soft), var(--acc)); }
+
+  .card {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 18px; padding: 20px 22px; margin-bottom: 16px;
+  }
+  .card h2 { font: 600 16px var(--font-display); margin-bottom: 12px; display: flex; align-items: center; gap: 10px; }
+  .card h2 .grow { flex: 1; }
+  .muted { color: var(--muted); }
+  .dim { color: var(--dim); }
+  .small { font-size: 13px; }
+
+  .btn {
+    display: inline-flex; align-items: center; gap: 7px; padding: 7px 13px; border-radius: 10px; cursor: pointer;
+    background: var(--panel-2); border: 1px solid var(--line-2); font-size: 13.5px; font-weight: 500;
+  }
+  .btn:hover { border-color: rgba(var(--acc-rgb), .5); background: rgba(var(--acc-rgb), .1); }
+  .btn.danger:hover { border-color: rgba(248, 113, 113, .6); background: rgba(248, 113, 113, .12); }
+  .btn.primary { background: linear-gradient(135deg, var(--acc-soft), var(--acc)); color: #1a0a04; border: 0; }
+  .icon-btn { width: 30px; height: 30px; border-radius: 8px; border: 0; background: none; cursor: pointer; color: var(--dim); display: grid; place-items: center; }
+  .icon-btn:hover { background: var(--panel-2); color: var(--text); }
+
+  .search {
+    width: 100%; padding: 11px 14px; border-radius: 12px; outline: 0;
+    background: rgba(255, 255, 255, .05); border: 1px solid var(--line);
+  }
+  .search:focus { border-color: rgba(var(--acc-rgb), .6); box-shadow: 0 0 0 3px rgba(var(--acc-rgb), .15); }
+
+  /* seznamy */
+  .day { margin: 18px 0 6px; font-size: 12.5px; font-weight: 600; color: var(--acc-soft); text-transform: uppercase; letter-spacing: .08em; }
+  .row { display: flex; align-items: center; gap: 12px; padding: 8px 10px; border-radius: 12px; }
+  .row:hover { background: var(--panel-2); }
+  .row .time { width: 46px; flex: none; color: var(--dim); font-size: 13px; font-variant-numeric: tabular-nums; }
+  .row .fav { width: 18px; height: 18px; flex: none; border-radius: 5px; background: rgba(255, 255, 255, .08); display: grid; place-items: center; font-size: 10px; font-weight: 700; overflow: hidden; }
+  .row .fav img { width: 18px; height: 18px; }
+  .row .main { flex: 1; min-width: 0; }
+  .row .t { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row .u { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--dim); font-size: 12.5px; }
+  .row a { text-decoration: none; }
+  .row .acts { display: flex; gap: 4px; opacity: 0; }
+  .row:hover .acts { opacity: 1; }
+
+  .bar { height: 6px; border-radius: 6px; background: rgba(255, 255, 255, .07); overflow: hidden; margin-top: 6px; }
+  .bar i { display: block; height: 100%; border-radius: 6px; background: linear-gradient(90deg, var(--acc-soft), var(--acc)); }
+  .state { font-size: 12.5px; font-weight: 600; padding: 2px 8px; border-radius: 999px; }
+  .state.done { color: var(--ok); background: rgba(74, 222, 128, .1); }
+  .state.failed { color: var(--bad); background: rgba(248, 113, 113, .1); }
+  .state.running { color: var(--acc-soft); background: rgba(var(--acc-rgb), .12); }
+
+  .big { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px; margin-bottom: 16px; }
+  .big .card { margin: 0; }
+  .big b { display: block; font: 700 34px var(--font-display); letter-spacing: -.02em; }
+
+  .opt { display: flex; align-items: center; gap: 14px; padding: 12px 0; border-top: 1px solid var(--line); }
+  .opt:first-of-type { border-top: 0; }
+  .opt .main { flex: 1; }
+  .seg { display: flex; gap: 4px; padding: 4px; border-radius: 12px; background: rgba(0, 0, 0, .25); border: 1px solid var(--line); }
+  .seg button { padding: 6px 12px; border-radius: 8px; border: 0; background: none; cursor: pointer; color: var(--muted); font-size: 13.5px; }
+  .seg button.on { color: #1a0a04; background: linear-gradient(135deg, var(--acc-soft), var(--acc)); font-weight: 600; }
+  .switch { width: 44px; height: 26px; border-radius: 999px; border: 0; cursor: pointer; position: relative; background: rgba(255, 255, 255, .14); flex: none; }
+  .switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%; background: #fff; transition: left .2s; }
+  .switch.on { background: var(--acc); }
+  .switch.on::after { left: 21px; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 6px 4px 11px; border-radius: 999px; background: var(--panel-2); border: 1px solid var(--line); margin: 3px; font-size: 13px; }
+  .empty { padding: 30px; text-align: center; color: var(--muted); border: 1px dashed var(--line-2); border-radius: 16px; }
+  svg.i { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  code { font-family: ui-monospace, "JetBrains Mono", monospace; font-size: 12.5px; color: var(--acc-soft); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <svg class="mark" viewBox="0 0 100 100" aria-hidden="true"><path d="M50 50L50 4L90 27Z" fill="#ff9a5c"/><path d="M50 50L90 27L90 73Z" fill="#f2602f"/><path d="M50 50L90 73L50 96Z" fill="#c9401f"/><path d="M50 50L50 96L10 73Z" fill="#a83219"/><path d="M50 50L10 73L10 27Z" fill="#e8552a"/><path d="M50 50L10 27L50 4Z" fill="#ffb47e"/><path d="M37 30H67V40H48V48H62V57H48V75H37Z" fill="#fff6ee"/></svg>
+    <div>
+      <h1 id="title">Ferrox</h1>
+      <div class="sub" id="subtitle"></div>
+    </div>
+    <nav class="tabs">
+      <a href="historie" data-p="historie">Historie</a>
+      <a href="stazene" data-p="stazene">Stažené</a>
+      <a href="hesla" data-p="hesla">Hesla</a>
+      <a href="stity" data-p="stity">Štíty</a>
+      <a href="nastaveni" data-p="nastaveni">Nastavení</a>
+    </nav>
+  </header>
+  <main id="app"></main>
+</div>
+
+<script>
+
+  // Servo kreslí vložená SVG bez CSS stránky → barvy ikon doplníme jako atributy
+  function fixSvg(scope) {
+    (scope || document).querySelectorAll('svg').forEach((svg) => {
+      if (svg.dataset.fx || svg.querySelector('[fill]')) return;
+      svg.dataset.fx = '1';
+      const cs = getComputedStyle(svg);
+      const color = cs.color || '#9c99a4';
+      svg.setAttribute('fill', 'none');
+      svg.setAttribute('stroke', color);
+      svg.setAttribute('stroke-width', parseFloat(cs.strokeWidth) || 1.8);
+      svg.setAttribute('stroke-linecap', 'round');
+      svg.setAttribute('stroke-linejoin', 'round');
+    });
+  }
+  const PAGE = /*PAGE*/"historie";
+  const DATA = /*DATA*/{};
+  const ENGINE = /*ENGINE*/"servo";
+
+  const $app = document.getElementById('app');
+  const api = (cmd, args = {}) => {
+    try { window.ipc.postMessage(JSON.stringify({ t: 'api', cmd, ...args })); } catch (_) {}
+  };
+  const el = (tag, attrs = {}, ...kids) => {
+    const e = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k === 'class') e.className = v;
+      else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+      else if (k === 'html') e.innerHTML = v;
+      else e.setAttribute(k, v);
+    }
+    for (const k of kids.flat()) if (k != null) e.append(k);
+    return e;
+  };
+  const ICON = {
+    x: '<svg class="i" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>',
+    trash: '<svg class="i" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>',
+    folder: '<svg class="i" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+    eye: '<svg class="i" viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>',
+    copy: '<svg class="i" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg>',
+    open: '<svg class="i" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5H5V6h5"/></svg>',
+  };
+  const host = (u) => { try { return new URL(u).hostname.replace(/^www\./, ''); } catch (_) { return ''; } };
+  const fav = (u, title) => {
+    const h = host(u);
+    const box = el('div', { class: 'fav' });
+    if (!h) { box.textContent = '•'; return box; }
+    const img = new Image();
+    img.src = 'https://icons.duckduckgo.com/ip3/' + h + '.ico';
+    img.onerror = () => { img.remove(); box.textContent = (title || h).trim().charAt(0).toUpperCase(); };
+    box.append(img);
+    return box;
+  };
+  const fmtBytes = (n) => n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(0) + ' kB'
+    : n < 1073741824 ? (n / 1048576).toFixed(1).replace('.', ',') + ' MB' : (n / 1073741824).toFixed(2).replace('.', ',') + ' GB';
+  const dayLabel = (d) => {
+    const today = new Date(); today.setHours(0, 0, 0, 0);
+    const x = new Date(d); x.setHours(0, 0, 0, 0);
+    const diff = Math.round((today - x) / 86400000);
+    if (diff === 0) return 'Dnes';
+    if (diff === 1) return 'Včera';
+    return x.toLocaleDateString('cs-CZ', { weekday: 'long', day: 'numeric', month: 'long', year: x.getFullYear() === today.getFullYear() ? undefined : 'numeric' });
+  };
+  const hhmm = (d) => d.toLocaleTimeString('cs-CZ', { hour: '2-digit', minute: '2-digit' });
+
+  document.querySelectorAll('nav.tabs a').forEach((a) => a.classList.toggle('on', a.dataset.p === PAGE));
+
+  // ============================================================ HISTORIE
+  function historie() {
+    document.getElementById('title').textContent = 'Historie';
+    let items = DATA.history || [];
+    document.getElementById('subtitle').textContent = items.length ? `${items.length.toLocaleString('cs-CZ')} navštívených stránek` : 'Zatím prázdná';
+    const q = el('input', { class: 'search', placeholder: 'Hledat v historii…', autofocus: '' });
+    const clear = el('button', { class: 'btn danger', html: ICON.trash + 'Vymazat celou historii', onclick: () => {
+      if (!confirm('Opravdu smazat celou historii?')) return;
+      api('clear_history'); items = []; draw();
+    } });
+    const list = el('div');
+    $app.append(el('div', { class: 'card' }, el('div', { style: 'display:flex;gap:10px' }, q, clear), list));
+    function draw() {
+      const term = q.value.trim().toLowerCase();
+      list.innerHTML = '';
+      const shown = items.filter((h) => !term || (h.title || '').toLowerCase().includes(term) || h.url.toLowerCase().includes(term));
+      if (!shown.length) { list.append(el('div', { class: 'empty', style: 'margin-top:16px' }, term ? 'Nic nenalezeno.' : 'Historie je prázdná.')); return; }
+      let lastDay = '';
+      for (const h of shown.slice(0, 600)) {
+        const d = new Date(h.time * 1000);
+        const label = dayLabel(d);
+        if (label !== lastDay) { list.append(el('div', { class: 'day' }, label)); lastDay = label; }
+        const rm = el('button', { class: 'icon-btn', title: 'Odebrat', html: ICON.x, onclick: () => {
+          api('delete_history', { url: h.url, time: h.time });
+          items = items.filter((x) => x !== h); draw();
+        } });
+        list.append(el('div', { class: 'row' },
+          el('div', { class: 'time' }, hhmm(d)), fav(h.url, h.title),
+          el('a', { class: 'main', href: h.url, title: h.url },
+            el('div', { class: 't' }, h.title || host(h.url) || h.url), el('div', { class: 'u' }, h.url)),
+          el('div', { class: 'acts' }, rm)));
+      }
+    }
+    q.addEventListener('input', draw);
+    draw();
+  }
+
+  // ============================================================ STAŽENÉ
+  function stazene() {
+    document.getElementById('title').textContent = 'Stažené soubory';
+    let items = DATA.downloads || [];
+    document.getElementById('subtitle').textContent = DATA.folder ? 'Ukládá se do ' + DATA.folder : '';
+    const list = el('div');
+    const head = el('h2', {}, el('span', { class: 'grow' }, 'Soubory'),
+      el('button', { class: 'btn', html: ICON.folder + 'Otevřít složku', onclick: () => api('open_downloads') }),
+      el('button', { class: 'btn danger', html: ICON.trash + 'Vyčistit seznam', onclick: () => {
+        api('clear_downloads'); items = items.filter((d) => d.state === 'running'); draw();
+      } }));
+    $app.append(el('div', { class: 'card' }, head, list));
+    function draw() {
+      list.innerHTML = '';
+      if (!items.length) { list.append(el('div', { class: 'empty' }, 'Zatím nic staženého.')); return; }
+      for (const d of items) {
+        const pct = d.total > 0 ? Math.min(100, Math.round(d.received / d.total * 100)) : 0;
+        const label = { running: 'Stahuje se', done: 'Hotovo', failed: 'Chyba' }[d.state] || d.state;
+        const size = d.state === 'running' ? `${fmtBytes(d.received)}${d.total ? ' z ' + fmtBytes(d.total) : ''}` : (d.received ? fmtBytes(d.received) : '');
+        const main = el('div', { class: 'main' },
+          el('div', { class: 't' }, d.file),
+          el('div', { class: 'u' }, `${size}${size ? ' · ' : ''}${host(d.url)}`));
+        if (d.state === 'running') main.append(el('div', { class: 'bar' }, el('i', { style: `width:${d.total ? pct : 30}%` })));
+        const acts = el('div', { class: 'acts', style: 'opacity:1' });
+        if (d.state === 'done') {
+          acts.append(el('button', { class: 'icon-btn', title: 'Otevřít', html: ICON.open, onclick: () => api('open_file', { id: d.id }) }));
+          acts.append(el('button', { class: 'icon-btn', title: 'Zobrazit ve složce', html: ICON.folder, onclick: () => api('show_file', { id: d.id }) }));
+        }
+        list.append(el('div', { class: 'row' }, fav(d.url, d.file), main, el('span', { class: 'state ' + d.state }, label), acts));
+      }
+    }
+    draw();
+    // průběh stahování – stránka se obnoví sama, dokud něco běží
+    if (items.some((d) => d.state === 'running')) setTimeout(() => location.reload(), 1500);
+  }
+
+  // ============================================================ HESLA
+  function hesla() {
+    document.getElementById('title').textContent = 'Hesla';
+    let items = DATA.logins || [];
+    document.getElementById('subtitle').textContent = DATA.master
+      ? 'Šifrováno ChaCha20-Poly1305 · chráněno hlavním heslem (Argon2id)'
+      : DATA.osProtected
+        ? `Šifrováno ChaCha20-Poly1305 · klíč chrání ${DATA.store}`
+        : 'Šifrováno ChaCha20-Poly1305 · trezor systému není dostupný, klíč je v souboru jen pro tvého uživatele';
+    const pwInput = (ph) => el('input', { class: 'search', type: 'password', placeholder: ph, autocomplete: 'new-password' });
+
+    if (DATA.locked) {
+      const pw = pwInput('Hlavní heslo');
+      const go = () => { if (pw.value) { api('vault_unlock', { password: pw.value }); pw.value = ''; } };
+      pw.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+      $app.append(el('div', { class: 'card', style: 'max-width:460px;margin:40px auto;text-align:center' },
+        el('div', { html: '<svg class="i" viewBox="0 0 24 24" style="width:42px;height:42px;color:var(--acc)"><rect x="5" y="11" width="14" height="10" rx="2.5"/><path d="M8 11V7.5a4 4 0 0 1 8 0V11"/></svg>' }),
+        el('h2', { style: 'justify-content:center;margin:10px 0 6px' }, 'Trezor je zamčený'),
+        el('div', { class: 'muted small', style: 'margin-bottom:14px' }, 'Zadej hlavní heslo. Po 15 minutách nečinnosti se trezor zase zamkne.'),
+        pw, el('div', { style: 'height:10px' }), el('button', { class: 'btn primary', onclick: go }, 'Odemknout')));
+      setTimeout(() => pw.focus(), 50);
+      return;
+    }
+    const q = el('input', { class: 'search', placeholder: 'Hledat web nebo jméno…' });
+    const list = el('div');
+    $app.append(el('div', { class: 'card' }, q, el('div', { style: 'height:8px' }), list));
+    function draw() {
+      const term = q.value.trim().toLowerCase();
+      list.innerHTML = '';
+      const shown = items.filter((l) => !term || l.origin.toLowerCase().includes(term) || l.username.toLowerCase().includes(term));
+      if (!shown.length) {
+        list.append(el('div', { class: 'empty' }, items.length ? 'Nic nenalezeno.' : 'Zatím žádná uložená hesla. Po přihlášení na webu ti Ferrox nabídne heslo uložit.'));
+        return;
+      }
+      for (const l of shown) {
+        const pw = el('div', { class: 'u', style: 'font-family:ui-monospace,monospace;letter-spacing:.1em' }, '••••••••••');
+        let shownPw = false;
+        const eye = el('button', { class: 'icon-btn', title: 'Zobrazit heslo', html: ICON.eye, onclick: () => {
+          shownPw = !shownPw; pw.textContent = shownPw ? l.password : '••••••••••'; pw.style.letterSpacing = shownPw ? '0' : '.1em';
+        } });
+        const copy = el('button', { class: 'icon-btn', title: 'Zkopírovat heslo', html: ICON.copy, onclick: () => api('copy', { text: l.password }) });
+        const rm = el('button', { class: 'icon-btn', title: 'Smazat', html: ICON.trash, onclick: () => {
+          if (!confirm('Smazat uložené heslo pro ' + host(l.origin) + '?')) return;
+          api('delete_login', { origin: l.origin, username: l.username }); items = items.filter((x) => x !== l); draw();
+        } });
+        list.append(el('div', { class: 'row' }, fav(l.origin, l.origin),
+          el('a', { class: 'main', href: l.origin },
+            el('div', { class: 't' }, host(l.origin) + (l.username ? ' · ' + l.username : '')), pw),
+          el('div', { class: 'acts', style: 'opacity:1' }, eye, copy, rm)));
+      }
+    }
+    q.addEventListener('input', draw);
+    draw();
+
+    let never = DATA.never || [];
+    const nev = el('div');
+    const drawNever = () => {
+      nev.innerHTML = '';
+      if (!never.length) { nev.append(el('div', { class: 'muted small' }, 'Žádné.')); return; }
+      for (const o of never) nev.append(el('span', { class: 'pill' }, host(o) || o, el('button', { class: 'icon-btn', html: ICON.x, title: 'Znovu nabízet', onclick: () => {
+        api('remove_pw_never', { origin: o }); never = never.filter((x) => x !== o); drawNever();
+      } })));
+    };
+    drawNever();
+    $app.append(el('div', { class: 'card' }, el('h2', {}, 'Weby, kde se uložení nenabízí'), nev));
+
+    // ---- hlavní heslo
+    const master = el('div', { class: 'card' }, el('h2', {}, el('span', { class: 'grow' }, 'Hlavní heslo'),
+      DATA.master ? el('button', { class: 'btn', onclick: () => api('vault_lock') }, 'Zamknout teď') : null));
+    if (!DATA.master) {
+      const a = pwInput('Nové hlavní heslo (aspoň 8 znaků)'), b = pwInput('Zopakuj hlavní heslo');
+      const msg = el('div', { class: 'small', style: 'color:var(--bad);min-height:18px;margin-top:6px' });
+      master.append(
+        el('div', { class: 'muted small', style: 'margin-bottom:12px' }, 'Nejvyšší zabezpečení: hesla půjdou otevřít jen po zadání hlavního hesla (klíč se z něj odvozuje přes Argon2id). Po spuštění a po 15 minutách nečinnosti je trezor zamčený. Hlavní heslo si zapamatuj – bez něj hesla nejde obnovit.'),
+        el('div', { style: 'display:flex;gap:10px' }, a, b), msg,
+        el('button', { class: 'btn primary', onclick: () => {
+          if (a.value.length < 8) { msg.textContent = 'Heslo musí mít aspoň 8 znaků.'; return; }
+          if (a.value !== b.value) { msg.textContent = 'Hesla se neshodují.'; return; }
+          api('vault_set_master', { password: a.value }); a.value = b.value = '';
+        } }, 'Nastavit hlavní heslo'));
+    } else {
+      const cur = pwInput('Současné hlavní heslo'), a = pwInput('Nové hlavní heslo'), b = pwInput('Zopakuj nové');
+      const msg = el('div', { class: 'small', style: 'color:var(--bad);min-height:18px;margin-top:6px' });
+      master.append(
+        el('div', { class: 'muted small', style: 'margin-bottom:12px' }, 'Trezor je chráněný hlavním heslem. Změna hesla nebo jeho zrušení (pak trezor chrání ' + DATA.store + '):'),
+        el('div', { style: 'display:flex;gap:10px' }, a, b), msg,
+        el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' },
+          el('button', { class: 'btn primary', onclick: () => {
+            if (a.value.length < 8) { msg.textContent = 'Heslo musí mít aspoň 8 znaků.'; return; }
+            if (a.value !== b.value) { msg.textContent = 'Hesla se neshodují.'; return; }
+            api('vault_set_master', { password: a.value }); a.value = b.value = '';
+          } }, 'Změnit hlavní heslo')),
+        el('div', { style: 'height:14px' }),
+        el('div', { style: 'display:flex;gap:10px' }, cur,
+          el('button', { class: 'btn danger', onclick: () => { if (cur.value) { api('vault_remove_master', { password: cur.value }); cur.value = ''; } } }, 'Zrušit hlavní heslo')));
+    }
+    $app.append(master);
+    $app.append(el('div', { class: 'card' }, el('h2', {}, 'Jak to funguje'),
+      el('div', { class: 'muted small', html: 'Hesla jsou v souboru zašifrovaná <b>ChaCha20-Poly1305</b> (256 bit, ověřované šifrování) náhodným datovým klíčem. Ten je obalený klíčem z <b>' + DATA.store + '</b>, nebo – pokud nastavíš hlavní heslo – klíčem odvozeným přes <b>Argon2id</b> (64 MiB, odolné proti lámání na grafikách). Šifrovaná je i historie, záložky a nastavení. Po přihlášení se nahoře objeví „Uložit heslo“. Příště Ferrox jméno i heslo vyplní sám – ale jen na <b>přesně stejné adrese</b> (doména i https), takže ho podvodná stránka nedostane. Přihlášení zůstávají uložená (cookies), takže se nemusíš přihlašovat znovu. Přihlášení přes Google/Microsoft/Apple se otevře v systémovém enginu, který ho podporuje.' })));
+  }
+
+  // ============================================================ ŠTÍTY
+  function stity() {
+    document.getElementById('title').textContent = 'Štíty';
+    document.getElementById('subtitle').textContent = 'Blokování reklam a trackerů · engine adblock-rust (Brave)';
+    const total = DATA.total || 0;
+    const saved = Math.round(total * 0.05);
+    const fmtTime = (s) => s < 60 ? s + ' s' : s < 3600 ? Math.round(s / 60) + ' min' : (s / 3600).toFixed(1).replace('.', ',') + ' h';
+    $app.append(el('div', { class: 'big' },
+      el('div', { class: 'card' }, el('b', {}, total.toLocaleString('cs-CZ')), el('span', { class: 'muted' }, 'zablokovaných reklam a trackerů')),
+      el('div', { class: 'card' }, el('b', {}, fmtTime(saved)), el('span', { class: 'muted' }, 'ušetřeného času (odhad)')),
+      el('div', { class: 'card' }, el('b', {}, fmtBytes(total * 45 * 1024)), el('span', { class: 'muted' }, 'ušetřených dat (odhad)'))));
+
+    const top = DATA.top || [];
+    const max = Math.max(1, ...top.map((t) => t.count));
+    const list = el('div');
+    if (!top.length) list.append(el('div', { class: 'empty' }, 'Zatím nic zablokováno.'));
+    for (const t of top) {
+      list.append(el('div', { class: 'row' }, fav('https://' + t.domain, t.domain),
+        el('div', { class: 'main' }, el('div', { class: 't' }, t.domain), el('div', { class: 'bar' }, el('i', { style: `width:${Math.max(3, t.count / max * 100)}%` }))),
+        el('b', { style: 'font-variant-numeric:tabular-nums' }, t.count.toLocaleString('cs-CZ'))));
+    }
+    $app.append(el('div', { class: 'card' }, el('h2', {}, 'Nejčastěji blokované domény'), list));
+
+    const dis = el('div');
+    let disabled = DATA.disabled || [];
+    const drawDis = () => {
+      dis.innerHTML = '';
+      if (!disabled.length) { dis.append(el('div', { class: 'muted small' }, 'Štíty jsou zapnuté všude.')); return; }
+      for (const h of disabled) dis.append(el('span', { class: 'pill' }, h, el('button', { class: 'icon-btn', title: 'Znovu zapnout štíty', html: ICON.x, onclick: () => {
+        api('enable_shields', { host: h }); disabled = disabled.filter((x) => x !== h); drawDis();
+      } })));
+    };
+    drawDis();
+    $app.append(el('div', { class: 'card' }, el('h2', {}, 'Weby s vypnutými štíty'), dis));
+    $app.append(el('div', { class: 'card' }, el('h2', {}, 'Filtrační seznamy'),
+      el('div', { class: 'muted small' }, (DATA.lists || []).join(' · ')),
+      el('div', { class: 'dim small', style: 'margin-top:8px' }, 'Seznamy se samy aktualizují každé 4 dny.'),
+      el('div', { style: 'margin-top:12px' }, el('button', { class: 'btn', onclick: (e) => { api('update_lists'); e.target.textContent = 'Aktualizuji…'; } }, 'Aktualizovat teď'))));
+  }
+
+  // ============================================================ NASTAVENÍ
+  function nastaveni() {
+    document.getElementById('title').textContent = 'Nastavení';
+    document.getElementById('subtitle').textContent = `Ferrox ${DATA.version || ''} · vlastní engine Servo + záložní ${DATA.systemEngine || 'systémový engine'}`;
+    const seg = (options, current, onPick) => {
+      const box = el('div', { class: 'seg' });
+      for (const [value, label] of options) {
+        const b = el('button', { class: value === current ? 'on' : '', onclick: () => {
+          box.querySelectorAll('button').forEach((x) => x.classList.remove('on')); b.classList.add('on'); onPick(value);
+        } }, label);
+        box.append(b);
+      }
+      return box;
+    };
+    const sw = (on, onToggle) => {
+      const b = el('button', { class: 'switch' + (on ? ' on' : '') });
+      b.onclick = () => { b.classList.toggle('on'); onToggle(b.classList.contains('on')); };
+      return b;
+    };
+
+    const engineCard = el('div', { class: 'card' }, el('h2', {}, 'Engine'),
+      el('div', { class: 'opt' },
+        el('div', { class: 'main' }, el('div', {}, 'Výchozí engine'),
+          el('div', { class: 'muted small' }, 'Servo je engine napsaný v Rustu, který je přímo v aplikaci. Systémový engine je ' + (DATA.systemEngine || '') + ' – použije se jako záloha.')),
+        seg([['servo', 'Servo'], ['system', 'Systémový']], DATA.defaultEngine, (v) => api('set_default_engine', { engine: v }))),
+      el('div', { class: 'opt' },
+        el('div', { class: 'main' }, el('div', {}, 'Automatický režim kompatibility'),
+          el('div', { class: 'muted small' }, 'Weby, které Servo zatím nezvládá (video, videohovory, velké webové aplikace), se otevřou v systémovém enginu.')),
+        sw(DATA.autoCompat, (on) => api('set_auto_compat', { on }))));
+    if (!DATA.servoAvailable) engineCard.append(el('div', { class: 'small', style: 'color:var(--bad);margin-top:8px' }, 'Servo se na tomto počítači nepodařilo spustit (chybí OpenGL) – vše jede přes systémový engine.'));
+    $app.append(engineCard);
+
+    $app.append(el('div', { class: 'card' }, el('h2', {}, 'Vyhledávání'),
+      el('div', { class: 'opt' }, el('div', { class: 'main' }, 'Vyhledávač v adresním řádku'),
+        seg([['google', 'Google'], ['seznam', 'Seznam'], ['duckduckgo', 'DuckDuckGo'], ['bing', 'Bing']], DATA.search, (v) => api('set_search', { search: v })))));
+
+    const sites = el('div');
+    let list = DATA.sites || [];
+    const drawSites = () => {
+      sites.innerHTML = '';
+      if (!list.length) { sites.append(el('div', { class: 'muted small' }, 'Zatím žádné. Engine pro web přepneš tlačítkem vedle adresního řádku.')); return; }
+      for (const s of list) {
+        sites.append(el('div', { class: 'row' }, fav('https://' + s.host, s.host),
+          el('div', { class: 'main' }, el('div', { class: 't' }, s.host)),
+          el('span', { class: 'state ' + (s.engine === 'servo' ? 'running' : 'done') }, s.engine === 'servo' ? 'Servo' : 'Systémový'),
+          el('button', { class: 'icon-btn', title: 'Zrušit', html: ICON.x, onclick: () => {
+            api('remove_site_engine', { host: s.host }); list = list.filter((x) => x !== s); drawSites();
+          } })));
+      }
+    };
+    drawSites();
+    $app.append(el('div', { class: 'card' }, el('h2', {}, 'Engine pro jednotlivé weby'), sites,
+      el('div', { class: 'dim small', style: 'margin-top:10px' }, 'Automaticky v systémovém enginu: ' + (DATA.compat || []).join(', '))));
+
+    $app.append(el('div', { class: 'card' }, el('h2', {}, 'O aplikaci'),
+      el('div', { class: 'muted small', html: `Ferrox ${DATA.version} · engine <b>Servo</b> (Rust, MPL 2.0) · štíty <b>adblock-rust</b> (Brave)<br>Data: <code></code>` }),
+      el('div', { style: 'margin-top:12px;display:flex;gap:8px' },
+        el('button', { class: 'btn', html: ICON.folder + 'Otevřít složku s daty', onclick: () => api('open_data_dir') }),
+        el('a', { class: 'btn', href: 'https://dudaondrej.eu' }, 'dudaondrej.eu'))));
+    $app.querySelector('code').textContent = DATA.dataDir || '';
+  }
+
+  ({ historie, stazene, hesla, stity, nastaveni }[PAGE] || historie)();
+  fixSvg();
+  new MutationObserver(() => fixSvg()).observe($app, { childList: true, subtree: true });
+</script>
+</body>
+</html>

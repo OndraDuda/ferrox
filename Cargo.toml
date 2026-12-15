@@ -1,0 +1,76 @@
+[package]
+name = "ferrox"
+version = "0.2.0"
+edition = "2024"
+description = "Ferrox – prohlížeč v Rustu s vlastním enginem Servo, záložním systémovým enginem a vestavěnými štíty (adblock z Brave)"
+authors = ["Ondřej Duda"]
+license = "MPL-2.0"
+
+[[bin]]
+name = "ferrox"
+path = "src/main.rs"
+
+[dependencies]
+# Vlastní engine napsaný v Rustu (Servo) – bez multiprocess a devtools, ať je binárka menší
+servo = { version = "0.9", default-features = false, features = ["aws-lc-rs", "bundled", "clipboard", "js_jit", "harfrust"] }
+euclid = "0.22"
+url = "2"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+raw-window-handle = "0.6"
+http = "1"
+# Záložní engine (systémový webview) + okno
+wry = { version = "0.58", features = ["devtools"] }
+tao = { version = "0.38", features = ["rwh_06"] }
+adblock = { version = "0.13", features = ["content-blocking"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = "3"
+dirs = "6"
+chacha20poly1305 = "0.10"
+argon2 = "0.5"
+zeroize = "1"
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
+arboard = { version = "3", default-features = false }
+rfd = { version = "0.18", default-features = false, features = ["gtk3"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+webview2-com = "0.39"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }
+
+# Linux: GTK kontejner pro webview + WebKit content filtry (adblock) + X11 plocha pro Servo
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"
+gdkx11 = "0.19"
+webkit2gtk = { version = "3", features = ["v2_38"] }
+webkit2gtk-sys = { version = "3", features = ["v2_38"] }
+glib-sys = "0.22"
+gio-sys = "0.22"
+gobject-sys = "0.22"
+
+# macOS: WKContentRuleList (adblock) + menu Úpravy + NSView pro Servo
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSString", "NSError", "NSGeometry"] }
+objc2-app-kit = { version = "0.3", features = ["NSView", "NSResponder", "NSGraphics"] }
+objc2-web-kit = { version = "0.3", features = ["WKContentRuleList", "WKContentRuleListStore", "WKUserContentController", "WKWebViewConfiguration", "WKWebView", "block2"] }
+block2 = "0.6"
+muda = { version = "0.22", default-features = false }
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true

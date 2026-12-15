@@ -1,0 +1,254 @@
+//! Uložená data prohlížeče: nastavení, záložky, historie, stahování.
+//!
+//! Všechno je v jednom `Arc<Mutex<Data>>`, protože k datům sahají i handlery `wry`
+//! (vlastní protokol pro interní stránky) a vlákna, která stahují soubory.
+
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    fs,
+    path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use crate::shields::data_dir;
+
+/// Který engine vykresluje stránku.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum EngineKind {
+    /// Vlastní engine napsaný v Rustu
+    Servo,
+    /// Engine operačního systému (WebView2 / WebKit)
+    System,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct Bookmark {
+    pub title: String,
+    pub url: String,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct HistoryEntry {
+    pub url: String,
+    pub title: String,
+    /// unix čas v sekundách
+    pub time: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum DlState {
+    Running,
+    Done,
+    Failed,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Download {
+    pub id: u64,
+    pub url: String,
+    pub file: String,
+    pub path: String,
+    pub state: DlState,
+    pub received: u64,
+    pub total: u64,
+    pub time: u64,
+}
+
+fn default_engine() -> EngineKind {
+    EngineKind::Servo
+}
+fn default_search() -> String {
+    "google".into()
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Settings {
+    #[serde(default)]
+    pub bookmarks: Vec<Bookmark>,
+    #[serde(default)]
+    pub shields_disabled: Vec<String>,
+    #[serde(default)]
+    pub total_blocked: u64,
+    /// Kolik bylo zablokováno z jednotlivých domén (statistiky štítů).
+    #[serde(default)]
+    pub blocked_domains: HashMap<String, u64>,
+    #[serde(default = "default_engine")]
+    pub default_engine: EngineKind,
+    /// Ruční volba enginu pro konkrétní weby (host → engine).
+    #[serde(default)]
+    pub site_engine: HashMap<String, EngineKind>,
+    #[serde(default = "default_search")]
+    pub search: String,
+    /// Weby, které Servo zatím nezvládá, se automaticky otevřou v systémovém enginu.
+    #[serde(default = "yes")]
+    pub auto_compat: bool,
+    /// Weby, kde se nemá nabízet uložení hesla.
+    #[serde(default)]
+    pub pw_never: Vec<String>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            bookmarks: Vec::new(),
+            shields_disabled: Vec::new(),
+            total_blocked: 0,
+            blocked_domains: HashMap::new(),
+            default_engine: EngineKind::Servo,
+            site_engine: HashMap::new(),
+            search: default_search(),
+            auto_compat: true,
+            pw_never: Vec::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Data {
+    pub settings: Settings,
+    pub history: Vec<HistoryEntry>,
+    pub downloads: Vec<Download>,
+    pub next_download: u64,
+    /// Je k dispozici engine Servo? (když se nepodaří vytvořit OpenGL, jede vše přes systémový)
+    pub servo_available: bool,
+    /// Šifrovaný trezor hesel
+    pub vault: Option<crate::passwords::Vault>,
+}
+
+pub type Store = Arc<Mutex<Data>>;
+
+pub fn lock(store: &Store) -> MutexGuard<'_, Data> {
+    store.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn settings_path() -> PathBuf {
+    data_dir().join("nastaveni.json")
+}
+fn history_path() -> PathBuf {
+    data_dir().join("historie.json")
+}
+fn downloads_path() -> PathBuf {
+    data_dir().join("stazene.json")
+}
+
+/// Načte zašifrovaný soubor profilu (`*.bin`). Starý nešifrovaný `*.json` se převezme a při
+/// příštím uložení smaže.
+fn read_json<T: for<'de> Deserialize<'de> + Default>(path: PathBuf) -> T {
+    let enc = path.with_extension("bin");
+    if let Ok(bytes) = fs::read(&enc) {
+        match crate::crypto::open(&bytes) {
+            Some(plain) => return serde_json::from_slice(&plain).unwrap_or_default(),
+            None => {
+                // klíč se ztratil (např. reset trezoru systému) – soubor odložit, nepřepsat
+                eprintln!("[šifrování] {} nejde rozšifrovat, odkládám ho", enc.display());
+                let _ = fs::rename(&enc, enc.with_extension("nelze-rozsifrovat"));
+                return T::default();
+            }
+        }
+    }
+    fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+/// Uloží soubor profilu zašifrovaný (ChaCha20-Poly1305, klíč v trezoru systému).
+fn write_json<T: Serialize>(path: PathBuf, value: &T) {
+    let Ok(json) = serde_json::to_vec(value) else { return };
+    let json = zeroize::Zeroizing::new(json);
+    let Some(data) = crate::crypto::seal(&json) else { return };
+    let enc = path.with_extension("bin");
+    // nejdřív do dočasného souboru, ať se při pádu nerozbije původní
+    let tmp = path.with_extension("tmp");
+    if fs::write(&tmp, data).is_ok() && fs::rename(&tmp, &enc).is_ok() {
+        // starý nešifrovaný soubor pryč
+        let _ = fs::remove_file(&path);
+    }
+}
+
+pub fn load() -> Data {
+    let mut downloads: Vec<Download> = read_json(downloads_path());
+    // stahování, které běželo při zavření, se nedokončilo
+    for d in &mut downloads {
+        if d.state == DlState::Running {
+            d.state = DlState::Failed;
+        }
+    }
+    let next_download = downloads.iter().map(|d| d.id).max().unwrap_or(0) + 1;
+    Data {
+        settings: read_json(settings_path()),
+        history: read_json(history_path()),
+        downloads,
+        next_download,
+        servo_available: false,
+        vault: Some(crate::passwords::Vault::open()),
+    }
+}
+
+impl Data {
+    pub fn save_settings(&self) {
+        write_json(settings_path(), &self.settings);
+    }
+    pub fn save_history(&self) {
+        write_json(history_path(), &self.history);
+    }
+    pub fn save_downloads(&self) {
+        write_json(downloads_path(), &self.downloads);
+    }
+
+    pub fn is_bookmarked(&self, url: &str) -> bool {
+        self.settings.bookmarks.iter().any(|b| b.url == url)
+    }
+
+    /// Přidá stránku do historie (stejnou adresu za sebou neopakuje, jen aktualizuje).
+    pub fn add_history(&mut self, url: &str, title: &str) {
+        if let Some(last) = self.history.last_mut() {
+            if last.url == url {
+                if !title.is_empty() {
+                    last.title = title.to_string();
+                }
+                last.time = now();
+                return;
+            }
+        }
+        self.history.push(HistoryEntry { url: url.into(), title: title.into(), time: now() });
+        const MAX: usize = 5000;
+        if self.history.len() > MAX {
+            let extra = self.history.len() - MAX;
+            self.history.drain(..extra);
+        }
+    }
+
+    /// Aktualizuje titulek posledního záznamu dané adresy (titulek často přijde až po načtení).
+    pub fn update_history_title(&mut self, url: &str, title: &str) {
+        if let Some(e) = self.history.iter_mut().rev().take(20).find(|e| e.url == url) {
+            e.title = title.into();
+        }
+    }
+
+    pub fn active_downloads(&self) -> usize {
+        self.downloads.iter().filter(|d| d.state == DlState::Running).count()
+    }
+
+    /// Vyhledávání pro adresní řádek.
+    pub fn search_url(&self) -> &'static str {
+        match self.settings.search.as_str() {
+            "duckduckgo" => "https://duckduckgo.com/?q=",
+            "seznam" => "https://search.seznam.cz/?q=",
+            "bing" => "https://www.bing.com/search?q=",
+            _ => "https://www.google.com/search?q=",
+        }
+    }
+}

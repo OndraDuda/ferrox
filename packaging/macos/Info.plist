@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key>                <string>Ferrox</string>
+  <key>CFBundleDisplayName</key>         <string>Ferrox</string>
+  <key>CFBundleIdentifier</key>          <string>eu.dudaondrej.ferrox</string>
+  <key>CFBundleExecutable</key>          <string>ferrox</string>
+  <key>CFBundleIconFile</key>            <string>icon.icns</string>
+  <key>CFBundlePackageType</key>         <string>APPL</string>
+  <key>CFBundleVersion</key>             <string>__VERSION__</string>
+  <key>CFBundleShortVersionString</key>  <string>__VERSION__</string>
+  <key>CFBundleDevelopmentRegion</key>   <string>cs</string>
+  <key>LSMinimumSystemVersion</key>      <string>11.0</string>
+  <key>LSApplicationCategoryType</key>   <string>public.app-category.productivity</string>
+  <key>NSHighResolutionCapable</key>     <true/>
+  <key>NSHumanReadableCopyright</key>    <string>© 2026 Ondřej Duda · dudaondrej.eu</string>
+  <!-- aby šel Ferrox nastavit jako výchozí prohlížeč -->
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key>     <string>Web URL</string>
+      <key>CFBundleTypeRole</key>    <string>Viewer</string>
+      <key>CFBundleURLSchemes</key>  <array><string>http</string><string>https</string></array>
+    </dict>
+  </array>
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key>  <string>HTML dokument</string>
+      <key>CFBundleTypeRole</key>  <string>Viewer</string>
+      <key>LSItemContentTypes</key><array><string>public.html</string></array>
+    </dict>
+  </array>
+</dict>
+</plist>
