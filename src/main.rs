@@ -46,7 +46,7 @@ use tao::{
     event::{ElementState, Event, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
     keyboard::ModifiersState,
-    window::{Fullscreen, Icon, Theme, Window, WindowBuilder},
+    window::{Fullscreen, Icon, ResizeDirection, Theme, Window, WindowBuilder},
 };
 use wry::{
     NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder,
@@ -177,7 +177,18 @@ struct Browser {
 
 impl Browser {
     fn top(&self) -> f64 {
-        if self.fullscreen { 0.0 } else { UI_HEIGHT }
+        if self.fullscreen { 0.0 } else { UI_HEIGHT + self.frame_inset() }
+    }
+
+    /// Okno je bez systémového rámu. Na Linuxu necháme kolem obsahu 5px okraj, za který jde okno
+    /// roztáhnout (tao ho obslouží samo; webview by jinak myš u okraje „spolkly“). Na Windows se
+    /// roztahuje za neviditelný stín okna, na macOS zůstal nativní rám → bez okraje.
+    fn frame_inset(&self) -> f64 {
+        if cfg!(target_os = "linux") && !self.fullscreen && !self.window.is_maximized() {
+            5.0
+        } else {
+            0.0
+        }
     }
 
     fn scale(&self) -> f64 {
@@ -191,16 +202,18 @@ impl Browser {
 
     fn ui_bounds(&self) -> Rect {
         let (w, _) = self.window_size();
+        let i = self.frame_inset();
         Rect {
-            position: LogicalPosition::new(0.0, 0.0).into(),
-            size: WryLogicalSize::new(w, UI_HEIGHT).into(),
+            position: LogicalPosition::new(i, i).into(),
+            size: WryLogicalSize::new((w - 2.0 * i).max(1.0), UI_HEIGHT).into(),
         }
     }
 
     fn content_rect(&self) -> LRect {
         let (w, h) = self.window_size();
+        let i = if self.fullscreen { 0.0 } else { self.frame_inset() };
         let top = self.top();
-        LRect { x: 0.0, y: top, w, h: (h - top).max(1.0) }
+        LRect { x: i, y: top, w: (w - 2.0 * i).max(1.0), h: (h - top - i).max(1.0) }
     }
 
     fn content_bounds(&self) -> Rect {
@@ -231,12 +244,19 @@ impl Browser {
         let scale = self.scale();
         if let Some(servo) = &self.servo {
             servo.surface.set_rect(rect, scale);
-            servo.resize(size);
-            let size = servo.size();
+            // Velikost měnit přes WebView::resize – Servo pak zvětší plochu I přepočítá stránku.
+            // (Dřív se plocha zvětšila napřed sama a Servo přepočet stránky přeskočilo, protože
+            // „velikost už sedí“ → po maximalizaci / F11 zůstala stránka v původní velikosti.)
+            let target = wry::dpi::PhysicalSize::new(size.width.max(1), size.height.max(1));
+            let mut resized = false;
             for tab in &self.tabs {
                 if let View::Servo(wv) = &tab.view {
-                    wv.resize(wry::dpi::PhysicalSize::new(size.width, size.height));
+                    wv.resize(target);
+                    resized = true;
                 }
+            }
+            if !resized {
+                servo.resize(size);
             }
         }
         self.needs_paint = true;
@@ -627,6 +647,8 @@ impl Browser {
             "bookmarked": bookmarked,
             "engine": tab.kind(),
             "systemEngine": pages::system_engine_name(),
+            "platform": if cfg!(target_os = "macos") { "mac" } else if cfg!(windows) { "windows" } else { "linux" },
+            "maximized": self.window.is_maximized(),
             "canSwitch": servo_available && !internal,
             "downloads": downloads,
         });
@@ -1774,6 +1796,35 @@ impl Browser {
                         let (id, action) = (msg["id"].as_str().unwrap_or(""), msg["action"].as_str().unwrap_or(""));
                         self.answer_ask(id, action);
                     }
+                    // vlastní záhlaví okna (systémový pruh okna je skrytý)
+                    "win_drag" => {
+                        let _ = self.window.drag_window();
+                    }
+                    "win_min" => self.window.set_minimized(true),
+                    "win_max" => {
+                        if self.fullscreen {
+                            self.toggle_fullscreen();
+                        } else {
+                            let max = self.window.is_maximized();
+                            self.window.set_maximized(!max);
+                        }
+                    }
+                    "win_close" => return false,
+                    "win_resize" => {
+                        let dir = match msg["dir"].as_str().unwrap_or("") {
+                            "n" => Some(ResizeDirection::North),
+                            "ne" => Some(ResizeDirection::NorthEast),
+                            "nw" => Some(ResizeDirection::NorthWest),
+                            "e" => Some(ResizeDirection::East),
+                            "w" => Some(ResizeDirection::West),
+                            _ => None,
+                        };
+                        if let Some(dir) = dir {
+                            if !self.window.is_maximized() && !self.fullscreen {
+                                let _ = self.window.drag_resize_window(dir);
+                            }
+                        }
+                    }
                     other => return self.command(other),
                 }
             }
@@ -2090,7 +2141,7 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
 /// Stáhne soubor (vedlejší vlákno). `progress(staženo, celkem)` se volá max. 4× za sekundu.
 fn download_to(url: &str, path: &Path, mut file: std::fs::File, progress: impl Fn(u64, u64)) -> bool {
     use std::io::{Read, Write};
-    let resp = match ureq::get(url).header("User-Agent", "Mozilla/5.0 Ferrox/0.2").call() {
+    let resp = match ureq::get(url).header("User-Agent", concat!("Mozilla/5.0 Ferrox/", env!("CARGO_PKG_VERSION"))).call() {
         Ok(r) => r,
         Err(e) => {
             eprintln!("[stahování] {url}: {e}");
@@ -2316,14 +2367,28 @@ fn main() -> wry::Result<()> {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
-    let window = WindowBuilder::new()
+    let builder = WindowBuilder::new()
         .with_title("Ferrox")
         .with_theme(Some(Theme::Dark))
         .with_inner_size(LogicalSize::new(1280.0, 820.0))
         .with_min_inner_size(LogicalSize::new(480.0, 320.0))
-        .with_window_icon(Icon::from_rgba(include_bytes!("../assets/icon64.rgba").to_vec(), 64, 64).ok())
-        .build(&event_loop)
-        .expect("nepodařilo se vytvořit okno");
+        .with_window_icon(Icon::from_rgba(include_bytes!("../assets/icon64.rgba").to_vec(), 64, 64).ok());
+    // Bez systémového pruhu okna – karty jsou až úplně nahoře (jako v Chrome).
+    // Windows: bez rámu, ale se stínem (za něj jde okno roztáhnout); tlačítka okna kreslí lišta.
+    #[cfg(windows)]
+    let builder = {
+        use tao::platform::windows::WindowBuilderExtWindows;
+        builder.with_decorations(false).with_undecorated_shadow(true)
+    };
+    // macOS: nativní „semafor“ zůstane, jen pruh s názvem zprůhlední a obsah sahá až nahoru.
+    #[cfg(target_os = "macos")]
+    let builder = {
+        use tao::platform::macos::WindowBuilderExtMacOS;
+        builder.with_titlebar_transparent(true).with_title_hidden(true).with_fullsize_content_view(true)
+    };
+    #[cfg(target_os = "linux")]
+    let builder = builder.with_decorations(false);
+    let window = builder.build(&event_loop).expect("nepodařilo se vytvořit okno");
 
     // --- štíty: engine z uložených seznamů, aktualizace na pozadí
     let total_blocked = Arc::new(AtomicU64::new(data.settings.total_blocked));
@@ -2487,6 +2552,8 @@ fn main() -> wry::Result<()> {
             resolve_input(&a, search)
         }
     });
+    // první rozvržení (okraj okna bez rámu, plocha Serva)
+    browser.layout();
     let start = start.unwrap_or_else(|| "ferrox://newtab".to_string());
     // systémový engine na Linuxu/macOS čeká na pravidla adblocku; Servo blokuje samo
     if cfg!(windows) || browser.route(&start) == EngineKind::Servo {
@@ -2516,6 +2583,8 @@ fn main() -> wry::Result<()> {
                         }
                     }
                     browser.layout();
+                    // ikona maximalizovat / obnovit v liště
+                    browser.push_state();
                 }
                 WindowEvent::ModifiersChanged(m) => browser.mods = m,
                 WindowEvent::CursorMoved { position, .. } => {

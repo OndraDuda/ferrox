@@ -1,5 +1,5 @@
 # Sestaví Ferrox pro Windows, macOS a Linux a nahraje instalačky do GitHub Release.
-# Spuštění: pushni tag (např. `git tag v0.2.0 && git push --tags`)
+# Spuštění: pushni tag (např. `git tag v0.3.0 && git push --tags`)
 #           nebo ručně v záložce Actions → "Build & Release" → Run workflow.
 #
 # Výsledek (vždy stejné názvy, takže odkazy na webu se nemění):
@@ -67,8 +67,12 @@ jobs:
           if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) { choco install nsis -y }
           $env:PATH += ";C:\Program Files (x86)\NSIS"
           New-Item -ItemType Directory -Force dist | Out-Null
-          makensis "-DVERSION=$ver" "-DSOURCE_DIR=$stage" "-DWV2_SETUP=$PWD\target\MicrosoftEdgeWebview2Setup.exe" packaging/windows/installer.nsi
-          if ($LASTEXITCODE -ne 0) { throw "makensis selhal" }
+          $out = makensis "-DVERSION=$ver" "-DSOURCE_DIR=$stage" "-DWV2_SETUP=$PWD\target\MicrosoftEdgeWebview2Setup.exe" packaging/windows/installer.nsi 2>&1
+          $code = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host $_ }
+          if ($code -ne 0) { throw "makensis selhal" }
+          # skript se musí číst jako UTF-8 (jinak má instalátor rozsypanou češtinu)
+          if (($out -join "`n") -match 'Processing script file: .*\(ACP\)') { throw "installer.nsi se načetl v ACP – chybí UTF-8 BOM" }
       - name: Test – tichá instalace a spuštění
         shell: pwsh
         run: |
@@ -81,8 +85,34 @@ jobs:
           Start-Sleep -Seconds 25
           if ($p.HasExited) { throw "Ferrox po spuštění spadl (kód $($p.ExitCode))" }
           Write-Host "Ferrox běží (PID $($p.Id))"
+          # screenshoty: normální okno, maximalizované, celá obrazovka (F11) – kontrola vzhledu
+          try {
+            Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+            Add-Type -Name W -Namespace U -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr h, int c); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr h);'
+            New-Item -ItemType Directory -Force screens | Out-Null
+            function Shot($name) {
+              $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+              $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+              $g = [System.Drawing.Graphics]::FromImage($bmp)
+              $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+              $bmp.Save("screens/$name.png"); $g.Dispose(); $bmp.Dispose()
+            }
+            $p.Refresh(); $h = $p.MainWindowHandle
+            Shot "1-okno"
+            [U.W]::ShowWindow($h, 3) | Out-Null; Start-Sleep -Seconds 6; Shot "2-maximalizovane"
+            [U.W]::SetForegroundWindow($h) | Out-Null; [System.Windows.Forms.SendKeys]::SendWait("{F11}"); Start-Sleep -Seconds 6; Shot "3-cela-obrazovka"
+            [System.Windows.Forms.SendKeys]::SendWait("{F11}"); Start-Sleep -Seconds 2
+            [U.W]::ShowWindow($h, 9) | Out-Null; Start-Sleep -Seconds 4; Shot "4-obnovene"
+          } catch { Write-Host "Screenshot se nepodařil: $_" }
+          if ($p.HasExited) { throw "Ferrox spadl při změně velikosti okna (kód $($p.ExitCode))" }
           Stop-Process -Id $p.Id -Force
           Start-Process "$env:LOCALAPPDATA\Programs\Ferrox\Odinstalovat.exe" -ArgumentList '/S' -Wait
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: windows-screens
+          path: screens/
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows

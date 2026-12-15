@@ -242,6 +242,36 @@
   }
   @keyframes load { to { left: 100%; } }
 
+  /* ================= záhlaví okna (bez systémového pruhu) ================= */
+  #dragfill { flex: 1 1 auto; align-self: stretch; min-width: 28px; }
+  #winctl { display: flex; align-self: flex-start; height: 38px; margin: -6px -10px 0 6px; flex: none; }
+  #winctl button {
+    width: 46px; height: 100%; display: grid; place-items: center; color: var(--muted);
+    transition: background .15s, color .15s;
+  }
+  #winctl button:hover { background: rgba(255, 255, 255, .08); color: var(--text); }
+  #winctl svg { width: 14px; height: 14px; stroke-width: 1.4; }
+  #winctl #wclose:hover { background: #e5292b; color: #fff; }
+  #wmax .restore, body.max #wmax .maximize { display: none; }
+  body.max #wmax .restore { display: block; }
+  body.mac #winctl { display: none; }
+  body.mac #tabs { padding-left: 82px; }          /* místo pro nativní „semafor“ macOS */
+  body:not(.mac) #ask { right: 156px; }           /* nepřekrývat tlačítka okna */
+
+  /* ================= užší okno ================= */
+  @media (max-width: 900px) {
+    #engineName { display: none; }
+    #engine { padding: 0 8px; }
+    #home, .sep { display: none; }
+  }
+  @media (max-width: 680px) {
+    #hist, #keys { display: none; }
+    #shield { padding: 0 8px; }
+    #count { display: none; }
+    #omni { margin: 0 4px; padding-left: 10px; }
+    #winctl button { width: 40px; }
+  }
+
   @media (prefers-reduced-motion: reduce) {
     *, ::before, ::after { animation-duration: .001ms !important; transition-duration: .001ms !important; }
   }
@@ -252,6 +282,15 @@
     <button id="newtab" title="Nová karta (Ctrl+T)">
       <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
     </button>
+    <div id="dragfill"></div>
+    <div id="winctl">
+      <button id="wmin" title="Minimalizovat"><svg viewBox="0 0 24 24"><path d="M5 12h14"/></svg></button>
+      <button id="wmax" title="Maximalizovat">
+        <svg class="maximize" viewBox="0 0 24 24"><rect x="5.5" y="5.5" width="13" height="13" rx="1.5"/></svg>
+        <svg class="restore" viewBox="0 0 24 24"><rect x="5.5" y="8.5" width="10" height="10" rx="1.5"/><path d="M8.5 8.5V6.5a1 1 0 0 1 1-1h8a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1h-2"/></svg>
+      </button>
+      <button id="wclose" title="Zavřít"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    </div>
   </div>
 
   <div id="bar">
@@ -397,9 +436,40 @@
     field.classList.add('pretty');
   }
 
+  // ---------- záhlaví okna: přesun, maximalizace dvojklikem, tlačítka, roztažení za horní okraj
+  $('wmin').onclick = () => send('win_min');
+  $('wmax').onclick = () => send('win_max');
+  $('wclose').onclick = () => send('win_close');
+  const isDragArea = (t) => t === tabsEl || t === $('dragfill');
+  const edgeDir = (e) => {
+    // horní okraj okna (Windows – tam ho jinak zakrývá lišta); na Linuxu řeší okraj samo tao
+    if (!state || state.platform !== 'windows' || state.maximized) return null;
+    if (e.clientY > 4) return null;
+    if (e.clientX <= 8) return 'nw';
+    if (e.clientX >= innerWidth - 9) return 'ne';
+    return 'n';
+  };
+  const CURSORS = { n: 'ns-resize', ne: 'nesw-resize', nw: 'nwse-resize' };
+  document.addEventListener('mousemove', (e) => {
+    const d = edgeDir(e);
+    document.documentElement.style.cursor = d ? CURSORS[d] : '';
+  });
+  document.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    const d = edgeDir(e);
+    if (d) { e.preventDefault(); send('win_resize', { dir: d }); return; }
+    if (isDragArea(e.target)) {
+      e.preventDefault();
+      if (e.detail === 2) send('win_max'); else send('win_drag');
+    }
+  }, true);
+
   window.rb = {
     render(s) {
       state = s;
+      document.body.classList.add(s.platform || 'windows');
+      document.body.classList.toggle('max', !!s.maximized);
+      $('wmax').title = s.maximized ? 'Obnovit' : 'Maximalizovat';
       renderTabs(s.tabs);
       const active = s.tabs.find((t) => t.active);
       const loading = !!(active && active.loading);

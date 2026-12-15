@@ -6,16 +6,13 @@
 <title>Ferrox — prohlížeč s vlastním enginem, trezorem hesel a blokováním reklam</title>
 <meta name="description" content="Ferrox – prohlížeč napsaný v Rustu s vlastním enginem Servo, šifrovaným trezorem hesel a vestavěným blokováním reklam a trackerů. Zdarma pro Windows, macOS a Linux.">
 <meta property="og:title" content="Ferrox – prohlížeč v Rustu">
-<meta property="og:image" content="assets/nahled.png">
-<link rel="icon" href="assets/icon.png">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=DM+Sans:opsz,wght@9..40,400;9..40,500;9..40,700&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet">
+<meta property="og:image" content="https://dudaondrej.eu/ferrox/assets/nahled.png">
+<meta property="og:url" content="https://dudaondrej.eu/ferrox/">
+<meta property="og:type" content="website">
+<link rel="icon" href="/ferrox/assets/icon.png">
+<link rel="stylesheet" href="/fonts/fonts.css">
+<link rel="canonical" href="https://dudaondrej.eu/ferrox/">
 <style>
-  /* ============ NASTAV SI ODKAZY ============
-     Varianta A – soubory na tvém hostingu:      downloads/Ferrox-Setup.exe
-     Varianta B – GitHub Releases:               https://github.com/UZIVATEL/ferrox/releases/latest/download/Ferrox-Setup.exe
-     → uprav konstantu DOWNLOADS dole ve skriptu */
   :root {
     --font-display: "Space Grotesk", "Segoe UI", sans-serif;
     --font-text: "DM Sans", "Segoe UI", sans-serif;
@@ -75,7 +72,7 @@
     font-size: .72rem; font-weight: 700; letter-spacing: .14em; text-transform: uppercase; animation: up .6s var(--ease-out) both; }
   .dot { width: 7px; height: 7px; border-radius: 50%; background: #4ade80; box-shadow: 0 0 0 3px rgba(74,222,128,.18); animation: pulse 2.6s ease-in-out infinite; }
   h1 { font: 700 clamp(2.8rem, 7vw, 5.4rem)/1.02 var(--font-display); letter-spacing: -.045em; max-width: 900px; margin: 0 auto 22px; animation: up .7s var(--ease-out) .1s both; }
-  h1 em { font-style: normal; color: transparent; background: linear-gradient(100deg, var(--acc-soft), var(--acc) 60%, var(--acc-deep)); -webkit-background-clip: text; background-clip: text; }
+  h1 em { font-style: normal; color: var(--acc); } /* plná barva – Servo (engine Ferroxu) zatím neumí background-clip: text */
   .lead { color: var(--muted); font-size: 1.12rem; max-width: 600px; margin: 0 auto 38px; animation: up .7s var(--ease-out) .2s both; }
   .cta { display: flex; gap: 14px; justify-content: center; flex-wrap: wrap; animation: up .7s var(--ease-out) .3s both; }
   .meta { margin-top: 18px; color: var(--dim); font: 500 .8rem var(--font-mono); animation: up .7s var(--ease-out) .38s both; }
@@ -119,6 +116,11 @@
 
   footer { padding: 40px 24px 50px; text-align: center; color: var(--dim); font-size: .85rem; border-top: 1px solid var(--line); position: relative; }
   footer::before { content: ""; position: absolute; top: -1px; left: 50%; transform: translateX(-50%); width: 220px; height: 1px; background: linear-gradient(90deg, transparent, var(--acc), transparent); }
+  .btn.is-soon { background: rgba(255,255,255,.05); color: var(--dim); border-color: var(--line-2); box-shadow: none; cursor: default; pointer-events: none; }
+  .btn.is-soon::after { display: none; }
+  .sum { margin-top: 14px; font: 500 .7rem var(--font-mono); color: var(--dim); word-break: break-all; }
+  .sums { margin-top: 26px; color: var(--dim); font-size: .85rem; }
+  .sums a { color: var(--muted); }
   footer a { color: var(--muted); text-decoration: none; } footer a:hover { color: var(--acc-soft); }
 
   @keyframes up { from { opacity: 0; transform: translateY(22px); filter: blur(6px); } to { opacity: 1; transform: none; filter: none; } }
@@ -130,7 +132,7 @@
 </head>
 <body>
   <nav class="nav">
-    <a class="brand" href="#"><img src="assets/icon.png" alt="">Ferrox</a>
+    <a class="brand" href="/ferrox/"><img src="/ferrox/assets/icon.png" alt="">Ferrox</a>
     <a class="link" href="#stahnout">Stáhnout</a>
     <a class="link" href="#funkce">Funkce</a>
     <a class="btn btn-primary btn-sm" href="#stahnout">Stáhnout zdarma</a>
@@ -147,8 +149,8 @@
       </a>
       <a class="btn btn-glass" href="#stahnout">Jiné systémy</a>
     </div>
-    <div class="meta" id="main-dl-meta">verze 0.2.0</div>
-    <div class="shot"><img src="assets/nahled.png" alt="Ferrox – náhled" loading="lazy"></div>
+    <div class="meta" id="main-dl-meta">&nbsp;</div>
+    <div class="shot"><img src="/ferrox/assets/nahled.png" alt="Ferrox – náhled" loading="lazy"></div>
   </header>
 
   <section id="stahnout">
@@ -163,7 +165,7 @@
           <div class="os"><svg viewBox="0 0 24 24"><path d="M3 5.5 10.5 4.5v7H3zM11.5 4.3 21 3v8.5h-9.5zM3 12.5h7.5v7L3 18.5zM11.5 12.5H21V21l-9.5-1.3z"/></svg></div>
           <h3>Windows</h3>
           <div class="info">Windows 10 / 11 · 64-bit</div>
-          <a class="btn btn-primary btn-sm" data-file="windows" href="#">Stáhnout .exe</a>
+          <a class="btn btn-primary btn-sm is-soon" data-file="windows" data-label="Stáhnout .exe" href="#stahnout" aria-disabled="true">Připravujeme</a>
           <ol>
             <li>Spusť <code>Ferrox-Setup.exe</code> (nepotřebuje práva správce).</li>
             <li>Když Windows ukáže „Počítač byl chráněn“, klikni na <b>Další informace → Přesto spustit</b>.</li>
@@ -176,7 +178,7 @@
           <div class="os"><svg viewBox="0 0 24 24"><path d="M16.4 12.6c0-2.3 1.9-3.4 2-3.5-1.1-1.6-2.8-1.8-3.4-1.8-1.4-.2-2.8.8-3.5.8-.7 0-1.8-.8-3-.8-1.6 0-3 .9-3.8 2.3-1.6 2.8-.4 7 1.2 9.3.8 1.1 1.7 2.4 2.9 2.3 1.2 0 1.6-.7 3-.7s1.8.7 3 .7c1.3 0 2.1-1.1 2.8-2.3.9-1.3 1.3-2.6 1.3-2.6s-2.5-1-2.5-3.7zM14.1 5.8c.6-.8 1.1-1.9 1-3-1 0-2.1.7-2.8 1.5-.6.7-1.1 1.8-1 2.9 1.1.1 2.1-.6 2.8-1.4z"/></svg></div>
           <h3>macOS</h3>
           <div class="info">macOS 11+ · Apple Silicon i Intel</div>
-          <a class="btn btn-primary btn-sm" data-file="mac" href="#">Stáhnout .dmg</a>
+          <a class="btn btn-primary btn-sm is-soon" data-file="mac" data-label="Stáhnout .dmg" href="#stahnout" aria-disabled="true">Připravujeme</a>
           <ol>
             <li>Otevři <code>Ferrox-macOS.dmg</code> a přetáhni ikonu do <b>Aplikace</b>.</li>
             <li>Poprvé: pravým tlačítkem na Ferrox → <b>Otevřít</b> → Otevřít.</li>
@@ -189,7 +191,7 @@
           <div class="os"><svg viewBox="0 0 24 24"><path d="M12 2c-2 0-3.3 1.7-3.3 4.2 0 1.3.3 2.2-.3 3.3-.8 1.4-2.9 3.6-2.9 6.6 0 .6.1 1.1.3 1.6-.7.4-1.8.5-1.8 1.4 0 1.1 2 1 3.3 1.7 1.2.6 2.3 1.2 3.2.7.4-.2.6-.5.7-.9h1.6c.1.4.3.7.7.9.9.5 2-.1 3.2-.7 1.3-.7 3.3-.6 3.3-1.7 0-.9-1.1-1-1.8-1.4.2-.5.3-1 .3-1.6 0-3-2.1-5.2-2.9-6.6-.6-1.1-.3-2-.3-3.3C15.3 3.7 14 2 12 2z"/></svg></div>
           <h3>Linux</h3>
           <div class="info">AppImage · x86_64 · Ubuntu, Mint, Fedora, Debian…</div>
-          <a class="btn btn-primary btn-sm" data-file="linux" href="#">Stáhnout .AppImage</a>
+          <a class="btn btn-primary btn-sm is-soon" data-file="linux" data-label="Stáhnout .AppImage" href="#stahnout" aria-disabled="true">Připravujeme</a>
           <ol>
             <li>Povol spuštění: <code>chmod +x Ferrox-x86_64.AppImage</code> (nebo Vlastnosti → Spustitelný).</li>
             <li>Spusť dvojklikem.</li>
@@ -197,6 +199,7 @@
           </ol>
         </div>
       </div>
+      <p class="sums">Kontrolní součty SHA-256: <a href="/ferrox/downloads/SHA256SUMS.txt">SHA256SUMS.txt</a></p>
     </div>
   </section>
 
@@ -216,31 +219,6 @@
 
   <footer>Ferrox · engine Servo (Rust) · Developed by <a href="https://dudaondrej.eu">dudaondrej.eu</a></footer>
 
-<script>
-  // ====== ODKAZY KE STAŽENÍ – uprav podle toho, kde soubory máš ======
-  const DOWNLOADS = {
-    windows: 'downloads/Ferrox-Setup.exe',
-    mac:     'downloads/Ferrox-macOS.dmg',
-    linux:   'downloads/Ferrox-x86_64.AppImage',
-  };
-  const LABELS = { windows: 'Stáhnout pro Windows', mac: 'Stáhnout pro Mac', linux: 'Stáhnout pro Linux' };
-  const META = { windows: 'verze 0.2.0 · Windows 10/11 · 64-bit', mac: 'verze 0.2.0 · macOS 11+ · Apple Silicon i Intel', linux: 'verze 0.2.0 · AppImage · x86_64' };
-
-  document.querySelectorAll('[data-file]').forEach((a) => {
-    a.href = DOWNLOADS[a.dataset.file];
-    a.setAttribute('download', '');
-  });
-
-  const ua = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent;
-  const os = /win/i.test(ua) ? 'windows' : /mac/i.test(ua) ? 'mac' : /linux|x11/i.test(ua) && !/android/i.test(navigator.userAgent) ? 'linux' : null;
-  if (os) {
-    const main = document.getElementById('main-dl');
-    main.href = DOWNLOADS[os];
-    main.setAttribute('download', '');
-    document.getElementById('main-dl-text').textContent = LABELS[os];
-    document.getElementById('main-dl-meta').textContent = META[os];
-    document.querySelector(`.card[data-os="${os}"]`).classList.add('rec');
-  }
-</script>
+<script src="/ferrox/ferrox.js?v=2" defer></script>
 </body>
 </html>

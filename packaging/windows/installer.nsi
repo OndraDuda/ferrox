@@ -1,8 +1,10 @@
-; =====================================================================
+﻿; =====================================================================
 ;  Ferrox – instalátor pro Windows (NSIS)
 ;  sestavení:  makensis -DVERSION=0.1.0 packaging/windows/installer.nsi
 ;  (cesty jsou relativní ke kořeni projektu, viz SOURCE_EXE níže)
 ; =====================================================================
+; Soubor MUSÍ být uložený jako UTF-8 s BOM – jinak ho makensis čte v kódování Windows (ACP)
+; a čeština se v instalátoru rozsype na „divné znaky“.
 Unicode true
 ManifestDPIAware true
 SetCompressor /SOLID lzma
