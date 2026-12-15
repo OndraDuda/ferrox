@@ -8,5 +8,6 @@ $dll = Get-ChildItem target\release\build -Recurse -Filter WebView2Loader.dll |
 $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
 $env:PATH += ";C:\Program Files (x86)\NSIS"
 New-Item -ItemType Directory -Force dist | Out-Null
-makensis "-DVERSION=$ver" "-DSOURCE_DLL=$($dll.FullName)" "-DVCRT_DIR=$env:WINDIR\System32" packaging\windows\installer.nsi
+# Sysnative = skutečné 64bitové System32 (makensis je 32bitový, jinak by vzal 32bitové DLL)
+makensis "-DVERSION=$ver" "-DSOURCE_DLL=$($dll.FullName)" "-DVCRT_DIR=$env:WINDIR\Sysnative" packaging\windows\installer.nsi
 Write-Host "Hotovo: dist\Ferrox-Setup.exe" -ForegroundColor Green

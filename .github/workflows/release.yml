@@ -28,6 +28,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - uses: ilammy/setup-nasm@v1
       - name: Build (Servo je velký – první sestavení trvá ~40 min)
         run: cargo build --release --locked
@@ -42,6 +44,15 @@ jobs:
           $dll = Get-ChildItem target/release/build -Recurse -Filter WebView2Loader.dll |
                  Where-Object { $_.FullName -like '*\x64\*' } | Select-Object -First 1
           if ($dll) { Copy-Item $dll.FullName $stage -Force }
+          # runtime Visual C++ x64 z instalace Visual Studia (NSIS je 32bitový a v System32 by
+          # kvůli přesměrování WOW64 našel 32bitové DLL → exe by nešlo spustit)
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $crt = Get-ChildItem "$vs\VC\Redist\MSVC" -Recurse -Directory -Filter "Microsoft.VC*.CRT" |
+                 Where-Object { $_.FullName -match '\\x64\\Microsoft\.VC\d+\.CRT$' -and $_.FullName -notmatch 'onecore|debug' } |
+                 Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $crt) { throw "Nenašel jsem x64 runtime Visual C++" }
+          Write-Host "VC runtime: $($crt.FullName)"
+          foreach ($f in 'vcruntime140.dll','vcruntime140_1.dll','msvcp140.dll') { Copy-Item (Join-Path $crt.FullName $f) $stage -Force }
           Write-Host "DLL v instalátoru:"; Get-ChildItem $stage | ForEach-Object { Write-Host "  $($_.Name)" }
           Write-Host "Závislosti ferrox.exe:"
           $db = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -find 'VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
@@ -54,7 +65,7 @@ jobs:
           if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) { choco install nsis -y }
           $env:PATH += ";C:\Program Files (x86)\NSIS"
           New-Item -ItemType Directory -Force dist | Out-Null
-          makensis "-DVERSION=$ver" "-DSOURCE_DIR=$stage" "-DWV2_SETUP=$PWD\target\MicrosoftEdgeWebview2Setup.exe" "-DVCRT_DIR=$env:WINDIR\System32" packaging/windows/installer.nsi
+          makensis "-DVERSION=$ver" "-DSOURCE_DIR=$stage" "-DWV2_SETUP=$PWD\target\MicrosoftEdgeWebview2Setup.exe" packaging/windows/installer.nsi
           if ($LASTEXITCODE -ne 0) { throw "makensis selhal" }
       - name: Test – tichá instalace a spuštění
         shell: pwsh
@@ -83,6 +94,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - name: Závislosti
         run: |
           sudo apt-get update
@@ -115,6 +128,8 @@ jobs:
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - name: .app + .dmg (Apple Silicon + Intel)
         run: sh packaging/macos/build-macos.sh
       - name: Test – podpis a spuštění
