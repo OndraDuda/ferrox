@@ -16,6 +16,9 @@ SetCompressor /SOLID lzma
 !ifndef SOURCE_DLL
   !define SOURCE_DLL ""
 !endif
+; SOURCE_DIR = složka se vším, co patří vedle Ferrox.exe (DLL knihovny); připraví ji release.yml
+; WV2_SETUP  = MicrosoftEdgeWebview2Setup.exe (oficiální bootstrapper ~2 MB) – když WebView2 chybí,
+;              instalátor ho sám tiše doinstaluje (pro aktuálního uživatele, bez práv správce)
 !ifndef OUTFILE
   !define OUTFILE "..\..\dist\Ferrox-Setup.exe"
 !endif
@@ -70,16 +73,23 @@ VIAddVersionKey /LANG=1029 "ProductVersion" "${VERSION}"
 !insertmacro MUI_LANGUAGE "Czech"
 
 ; ---------------------------------------------------------------- kontrola WebView2
-Function .onInit
-  ; WebView2 Runtime je ve Windows 10/11 standardně (součást Edge)
-  ReadRegStr $0 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
-  ${If} $0 == ""
-    ReadRegStr $0 HKCU "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
+Var WV2
+Function DetectWebView2
+  ; WebView2 Runtime je ve Windows 10/11 standardně (součást Edge) – ale ne všude
+  StrCpy $WV2 ""
+  SetRegView 64
+  ReadRegStr $WV2 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
+  SetRegView 32
+  ${If} $WV2 == ""
+  ${OrIf} $WV2 == "0.0.0.0"
+    ReadRegStr $WV2 HKLM "SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
   ${EndIf}
-  ${If} $0 == ""
-  ${OrIf} $0 == "0.0.0.0"
-    MessageBox MB_YESNO|MB_ICONEXCLAMATION "${APP} potřebuje Microsoft Edge WebView2 Runtime, který na tomto počítači chybí.$\r$\n$\r$\nOtevřít stránku ke stažení?" IDNO +2
-      ExecShell "open" "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
+  ${If} $WV2 == ""
+  ${OrIf} $WV2 == "0.0.0.0"
+    ReadRegStr $WV2 HKCU "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
+  ${EndIf}
+  ${If} $WV2 == "0.0.0.0"
+    StrCpy $WV2 ""
   ${EndIf}
 FunctionEnd
 
@@ -93,8 +103,28 @@ Section "${APP} (povinné)" SecMain
   ; zavřít běžící prohlížeč, ať jde přepsat
   nsExec::Exec 'taskkill /f /im ${EXE}'
 
+  ; chybí-li WebView2 Runtime, doinstalovat ho (záložní engine bez něj nepoběží)
+  Call DetectWebView2
+  ${If} $WV2 == ""
+    !ifdef WV2_SETUP
+      DetailPrint "Instaluji Microsoft Edge WebView2 Runtime…"
+      InitPluginsDir
+      File "/oname=$PLUGINSDIR\MicrosoftEdgeWebview2Setup.exe" "${WV2_SETUP}"
+      ExecWait '"$PLUGINSDIR\MicrosoftEdgeWebview2Setup.exe" /silent /install' $0
+      Call DetectWebView2
+    !endif
+    ${If} $WV2 == ""
+      MessageBox MB_YESNO|MB_ICONEXCLAMATION "${APP} potřebuje Microsoft Edge WebView2 Runtime, který se nepodařilo nainstalovat.$\r$\n$\r$\nOtevřít stránku ke stažení?" /SD IDNO IDNO +2
+        ExecShell "open" "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
+    ${EndIf}
+  ${EndIf}
+
   SetOutPath "$INSTDIR"
   File "/oname=${EXE}" "${SOURCE_EXE}"
+  !ifdef SOURCE_DIR
+    ; všechny DLL, které exe potřebuje (WebView2Loader, případně ANGLE apod.)
+    File /nonfatal "${SOURCE_DIR}\*.dll"
+  !endif
   !if "${SOURCE_DLL}" != ""
     File "${SOURCE_DLL}"
   !endif
@@ -167,10 +197,10 @@ SectionEnd
 Section "Uninstall"
   nsExec::Exec 'taskkill /f /im ${EXE}'
   Delete "$INSTDIR\${EXE}"
-  Delete "$INSTDIR\WebView2Loader.dll"
-  Delete "$INSTDIR\vcruntime140.dll"
-  Delete "$INSTDIR\vcruntime140_1.dll"
-  Delete "$INSTDIR\msvcp140.dll"
+  ; DLL jen ze složky Ferroxu a jen když je to opravdu ona (pojistka proti smazání cizí složky)
+  ${If} ${FileExists} "$INSTDIR\icon.ico"
+    Delete "$INSTDIR\*.dll"
+  ${EndIf}
   Delete "$INSTDIR\icon.ico"
   Delete "$INSTDIR\Odinstalovat.exe"
   RMDir "$INSTDIR"

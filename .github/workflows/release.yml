@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -34,13 +34,42 @@ jobs:
       - name: Instalátor (NSIS)
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          # všechny DLL vedle exe (cargo je tam kopíruje) + WebView2Loader x64
+          $stage = "$PWD\target\stage"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Get-ChildItem target/release -Filter *.dll -File | Copy-Item -Destination $stage
           $dll = Get-ChildItem target/release/build -Recurse -Filter WebView2Loader.dll |
                  Where-Object { $_.FullName -like '*\x64\*' } | Select-Object -First 1
+          if ($dll) { Copy-Item $dll.FullName $stage -Force }
+          Write-Host "DLL v instalátoru:"; Get-ChildItem $stage | ForEach-Object { Write-Host "  $($_.Name)" }
+          Write-Host "Závislosti ferrox.exe:"
+          $db = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -find 'VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          if ($db) { & $db /dependents target/release/ferrox.exe }
+          # oficiální bootstrapper WebView2 (doinstaluje runtime, když chybí)
+          Invoke-WebRequest -Uri "https://go.microsoft.com/fwlink/p/?LinkId=2124703" -OutFile "$PWD\target\MicrosoftEdgeWebview2Setup.exe"
+          $sig = Get-AuthenticodeSignature "$PWD\target\MicrosoftEdgeWebview2Setup.exe"
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') { throw "WebView2 bootstrapper nemá platný podpis Microsoftu" }
           $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) { choco install nsis -y }
           $env:PATH += ";C:\Program Files (x86)\NSIS"
           New-Item -ItemType Directory -Force dist | Out-Null
-          makensis "-DVERSION=$ver" "-DSOURCE_DLL=$($dll.FullName)" "-DVCRT_DIR=$env:WINDIR\System32" packaging/windows/installer.nsi
+          makensis "-DVERSION=$ver" "-DSOURCE_DIR=$stage" "-DWV2_SETUP=$PWD\target\MicrosoftEdgeWebview2Setup.exe" "-DVCRT_DIR=$env:WINDIR\System32" packaging/windows/installer.nsi
+          if ($LASTEXITCODE -ne 0) { throw "makensis selhal" }
+      - name: Test – tichá instalace a spuštění
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Start-Process dist/Ferrox-Setup.exe -ArgumentList '/S' -Wait
+          $exe = "$env:LOCALAPPDATA\Programs\Ferrox\Ferrox.exe"
+          if (-not (Test-Path $exe)) { throw "Ferrox.exe se nenainstaloval" }
+          Get-ChildItem "$env:LOCALAPPDATA\Programs\Ferrox" | ForEach-Object { Write-Host "  $($_.Name)" }
+          $p = Start-Process $exe -ArgumentList 'https://example.com' -PassThru
+          Start-Sleep -Seconds 25
+          if ($p.HasExited) { throw "Ferrox po spuštění spadl (kód $($p.ExitCode))" }
+          Write-Host "Ferrox běží (PID $($p.Id))"
+          Stop-Process -Id $p.Id -Force
+          Start-Process "$env:LOCALAPPDATA\Programs\Ferrox\Odinstalovat.exe" -ArgumentList '/S' -Wait
       - uses: actions/upload-artifact@v4
         with:
           name: windows
@@ -63,6 +92,15 @@ jobs:
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
       - name: AppImage
         run: sh packaging/linux/build-appimage.sh
+      - name: Test – spuštění AppImage
+        run: |
+          sudo apt-get install -y xvfb dbus-x11 libfuse2
+          export HOME=$(mktemp -d)
+          xvfb-run -a dbus-run-session ./dist/Ferrox-x86_64.AppImage https://example.com > ferrox.log 2>&1 &
+          sleep 30
+          cat ferrox.log
+          pgrep -x ferrox || { echo "Ferrox po spuštění spadl"; exit 1; }
+          pkill -x ferrox || true
       - uses: actions/upload-artifact@v4
         with:
           name: linux
@@ -79,6 +117,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: .app + .dmg (Apple Silicon + Intel)
         run: sh packaging/macos/build-macos.sh
+      - name: Test – podpis a spuštění
+        run: |
+          codesign --verify --deep --strict --verbose=2 target/Ferrox.app
+          lipo -archs target/Ferrox.app/Contents/MacOS/ferrox
+          export HOME=$(mktemp -d)
+          target/Ferrox.app/Contents/MacOS/ferrox https://example.com > ferrox.log 2>&1 &
+          PID=$!
+          sleep 30
+          cat ferrox.log
+          kill -0 $PID || { echo "Ferrox po spuštění spadl"; exit 1; }
+          kill $PID || true
       - uses: actions/upload-artifact@v4
         with:
           name: macos
@@ -88,6 +137,8 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/')
     needs: [windows, linux, macos]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
