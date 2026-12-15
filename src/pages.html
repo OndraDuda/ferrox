@@ -282,6 +282,8 @@
     let items = DATA.logins || [];
     document.getElementById('subtitle').textContent = DATA.master
       ? 'Šifrováno ChaCha20-Poly1305 · chráněno hlavním heslem (Argon2id)'
+      : DATA.tempKey
+        ? `⚠ ${DATA.store} teď neodpovídá – hesla a historie se do restartu neukládají`
       : DATA.osProtected
         ? `Šifrováno ChaCha20-Poly1305 · klíč chrání ${DATA.store}`
         : 'Šifrováno ChaCha20-Poly1305 · trezor systému není dostupný, klíč je v souboru jen pro tvého uživatele';

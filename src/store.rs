@@ -150,6 +150,7 @@ fn read_json<T: for<'de> Deserialize<'de> + Default>(path: PathBuf) -> T {
     if let Ok(bytes) = fs::read(&enc) {
         match crate::crypto::open(&bytes) {
             Some(plain) => return serde_json::from_slice(&plain).unwrap_or_default(),
+            None if crate::crypto::profile_key().temporary => return T::default(),
             None => {
                 // klíč se ztratil (např. reset trezoru systému) – soubor odložit, nepřepsat
                 eprintln!("[šifrování] {} nejde rozšifrovat, odkládám ho", enc.display());

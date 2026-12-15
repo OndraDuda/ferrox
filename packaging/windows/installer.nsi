@@ -77,13 +77,14 @@ Var WV2
 Function DetectWebView2
   ; WebView2 Runtime je ve Windows 10/11 standardně (součást Edge) – ale ne všude
   StrCpy $WV2 ""
+  ; 64bitový pohled: celostrojová instalace (WOW6432Node) i nativní klíč
   SetRegView 64
   ReadRegStr $WV2 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
-  SetRegView 32
   ${If} $WV2 == ""
   ${OrIf} $WV2 == "0.0.0.0"
     ReadRegStr $WV2 HKLM "SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
   ${EndIf}
+  SetRegView lastused
   ${If} $WV2 == ""
   ${OrIf} $WV2 == "0.0.0.0"
     ReadRegStr $WV2 HKCU "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"

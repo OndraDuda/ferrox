@@ -228,6 +228,7 @@ fn page_data(page: &str, data: &Data, total_blocked: u64) -> serde_json::Value {
             json!({
                 "logins": logins, "locked": locked, "master": master,
                 "osProtected": crate::crypto::profile_key().os_protected,
+                "tempKey": crate::crypto::profile_key().temporary,
                 "never": s.pw_never, "store": key_store_name(),
             })
         }

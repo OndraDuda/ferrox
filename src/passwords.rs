@@ -219,6 +219,9 @@ impl Vault {
         self.sealed = sealed;
         self.wrapped = match self.mode {
             MODE_OS => {
+                if crypto::profile_key().temporary {
+                    return false; // trezor systému neodpovídá → neukládat
+                }
                 let kek = kek.unwrap_or_else(|| crypto::profile_key().key.clone());
                 match wrap(&kek, data_key, MODE_OS) {
                     Some(w) => w,

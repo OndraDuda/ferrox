@@ -152,6 +152,12 @@ struct Browser {
     login_nonce: HashMap<u32, String>,
     /// ochrana proti zahlcení dialogy (`for(;;) alert(1)`): karta → (začátek okna, počet)
     dialog_guard: HashMap<u32, (Instant, u32)>,
+    /// předchozí tajné číslo karty + kdy se vyměnilo (formulář odeslaný těsně při odchodu)
+    prev_nonce: HashMap<u32, (String, Instant)>,
+    /// ochrana proti zahlcení zkratkami ze stránky (max. 5 za sekundu)
+    key_guard: HashMap<u32, (Instant, u32)>,
+    /// schránka žije po celou dobu běhu (na Linuxu bez správce schránky by se obsah po zavření ztratil)
+    clipboard: RefCell<Option<arboard::Clipboard>>,
     /// poslední práce s trezorem hesel (automatické zamknutí po nečinnosti)
     vault_used: Instant,
     /// kdy jsme naposledy připomněli zamčený trezor
@@ -318,7 +324,23 @@ impl Browser {
                 let _ = p_dl_done.send_event(UserEvent::SysDownloadDone(url, path, ok));
             })
             .with_custom_protocol("ferrox".into(), move |_id, req| {
-                let page = internal_page(&req.uri().to_string()).unwrap_or_else(|| "newtab".into());
+                // jen skutečné interní stránky a jen jako dokument (ne <img>/fetch z cizího webu –
+                // na Windows jde sem vše na http://ferrox.*)
+                let dest_ok = req
+                    .headers()
+                    .get("sec-fetch-dest")
+                    .and_then(|v| v.to_str().ok())
+                    .is_none_or(|d| d.eq_ignore_ascii_case("document"));
+                let page = match internal_page(&req.uri().to_string()) {
+                    Some(p) if dest_ok => p,
+                    _ => {
+                        return Response::builder()
+                            .status(404)
+                            .header("Content-Type", "text/plain; charset=utf-8")
+                            .body(Cow::Borrowed(&b"Not found"[..]))
+                            .unwrap();
+                    }
+                };
                 let html = pages::render(&page, &lock(&store), total.load(Ordering::Relaxed), EngineKind::System);
                 Response::builder()
                     .header("Content-Type", "text/html; charset=utf-8")
@@ -505,6 +527,8 @@ impl Browser {
         self.pending.retain(|_, (tab, _)| *tab != id);
         self.login_nonce.remove(&id);
         self.dialog_guard.remove(&id);
+        self.prev_nonce.remove(&id);
+        self.key_guard.remove(&id);
         self.tabs.remove(idx); // drop WebView = zavření
         self.shields.remove_tab(id);
         #[cfg(not(windows))]
@@ -842,13 +866,24 @@ impl Browser {
                 // zkratky ze stránky beru jen z aktivní karty a jen ty, které posílá content.js
                 // (stránka si tak nemůže sama zapnout celou obrazovku, vypnout štíty apod.)
                 const PAGE_KEYS: &[&str] = &[
-                    "newtab", "closetab", "back", "forward", "focusurl", "reload", "bookmark", "prevtab",
-                    "nexttab", "home", "history", "downloads", "zoomin", "zoomout", "zoomreset",
+                    "newtab", "closetab", "back", "forward", "focusurl", "reload", "prevtab", "nexttab",
+                    "home", "fullscreen", "devtools",
                 ];
                 let k = msg["k"].as_str().unwrap_or("");
-                if id == self.active && PAGE_KEYS.contains(&k) {
-                    return self.command(k);
+                if id != self.active || !PAGE_KEYS.contains(&k) {
+                    return true;
                 }
+                // max. 5 zkratek za sekundu (stránka by jinak mohla otevírat karty ve smyčce)
+                let now = Instant::now();
+                let g = self.key_guard.entry(id).or_insert((now, 0));
+                if g.0.elapsed() > Duration::from_secs(1) {
+                    *g = (now, 0);
+                }
+                g.1 += 1;
+                if g.1 > 5 {
+                    return true;
+                }
+                return self.command(k);
             }
             "cosmetic" => {
                 let url = msg["url"].as_str().unwrap_or("");
@@ -875,12 +910,15 @@ impl Browser {
                 self.resolve_menu(token, msg["value"].as_str());
             }
             "login_save" => {
-                let ok = self.login_nonce.get(&id).is_some_and(|n| msg["n"].as_str() == Some(n.as_str()));
-                if ok {
+                if self.nonce_ok(id, msg["n"].as_str().unwrap_or("")) {
                     self.offer_save_password(&tab_url, &msg);
                 }
             }
             "login_query" => {
+                // jen z content.js hlavního rámu (zná tajné číslo, skript stránky ani iframe ne)
+                if !self.nonce_ok(id, msg["n"].as_str().unwrap_or("")) {
+                    return true;
+                }
                 // vyplňujeme jen na přesně stejném původu jako je stránka v kartě
                 let origin = passwords::origin_of(&tab_url);
                 // na nešifrovaném http:// nevyplňovat nikdy (útočník v síti by si podstrčil formulář)
@@ -1028,7 +1066,16 @@ impl Browser {
 
     /// Zkopíruje text (heslo) do schránky a po 30 s ho smaže, pokud tam pořád je.
     fn copy_secret(&self, text: zeroize::Zeroizing<String>) {
-        match arboard::Clipboard::new().and_then(|mut c| c.set_text(text.as_str())) {
+        let mut cb = self.clipboard.borrow_mut();
+        if cb.is_none() {
+            *cb = arboard::Clipboard::new().ok();
+        }
+        let result = match cb.as_mut() {
+            Some(c) => c.set_text(text.as_str()),
+            None => Err(arboard::Error::ClipboardNotSupported),
+        };
+        drop(cb);
+        match result {
             Ok(()) => {
                 self.toast("Zkopírováno do schránky – za 30 s se smaže");
                 std::thread::spawn(move || {
@@ -1047,17 +1094,27 @@ impl Browser {
     /// Nová stránka v kartě → nové tajné číslo pro `login_save` (staré přestane platit).
     fn rotate_login_nonce(&mut self, id: u32) {
         let n = crypto::to_hex(&crypto::random_bytes::<16>());
-        self.login_nonce.insert(id, n);
+        if let Some(old) = self.login_nonce.insert(id, n) {
+            self.prev_nonce.insert(id, (old, Instant::now()));
+        }
+    }
+
+    /// Platné tajné číslo karty (nebo to předchozí do 5 s po výměně).
+    fn nonce_ok(&self, id: u32, given: &str) -> bool {
+        if given.is_empty() {
+            return false;
+        }
+        let eq = |a: &str| a.len() == given.len() && a.bytes().zip(given.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0;
+        self.login_nonce.get(&id).is_some_and(|n| eq(n))
+            || self.prev_nonce.get(&id).is_some_and(|(n, t)| t.elapsed() < Duration::from_secs(5) && eq(n))
     }
 
     /// Předá tajné číslo hlavnímu rámu stránky (iframe ho nevidí).
     fn push_login_nonce(&self, id: u32) {
         if let Some(n) = self.login_nonce.get(&id) {
             let n = serde_json::to_string(n).unwrap_or_default();
-            self.eval_in_tab(
-                id,
-                &format!("try{{Object.defineProperty(window,'__ferroxN',{{value:{n},configurable:false}})}}catch(_){{}}"),
-            );
+            // content.js si číslo schová ve svém uzávěru – skript stránky ho nepřečte
+            self.eval_in_tab(id, &format!("window.__ferroxSetN && __ferroxSetN({n})"));
         }
     }
 
@@ -1175,7 +1232,15 @@ impl Browser {
                 let password = zeroize::Zeroizing::new(s("password"));
                 let current = zeroize::Zeroizing::new(s("current"));
                 // změna existujícího hlavního hesla jen se současným heslem
-                let allowed = lock(&self.store).vault.as_ref().is_some_and(|v| !v.has_master() || v.verify_master(&current));
+                let (allowed, locked) = lock(&self.store)
+                    .vault
+                    .as_ref()
+                    .map(|v| (!v.has_master() || v.verify_master(&current), v.is_locked()))
+                    .unwrap_or((false, false));
+                if locked {
+                    self.toast("Trezor je zamčený – nejdřív ho odemkni");
+                    return;
+                }
                 if !allowed {
                     self.toast("Špatné současné hlavní heslo");
                     return;
@@ -1194,8 +1259,9 @@ impl Browser {
                 if msg["cmd"] == "copy_password" {
                     self.copy_secret(pw);
                 } else {
-                    let arg = serde_json::to_string(pw.as_str()).unwrap_or_default();
-                    self.eval_in_tab(tab_id, &format!("window.__ferroxReveal && __ferroxReveal({arg})"));
+                    let arg = zeroize::Zeroizing::new(serde_json::to_string(pw.as_str()).unwrap_or_default());
+                    let js = zeroize::Zeroizing::new(format!("window.__ferroxReveal && __ferroxReveal({})", arg.as_str()));
+                    self.eval_in_tab(tab_id, &js);
                 }
             }
             "vault_remove_master" => {
@@ -1281,8 +1347,10 @@ impl Browser {
                 if started {
                     self.rotate_login_nonce(id);
                 }
-                if matches!(status, servo::LoadStatus::Complete) {
+                if matches!(status, servo::LoadStatus::HeadParsed | servo::LoadStatus::Complete | servo::LoadStatus::Stopped) {
                     self.push_login_nonce(id);
+                }
+                if matches!(status, servo::LoadStatus::Complete) {
                     self.record_history(id);
                 }
                 self.push_state();
@@ -1624,7 +1692,26 @@ impl Browser {
         };
         let _ = std::fs::create_dir_all(&dir);
         let name = file_name_from_url(url);
-        let path = unique_path(&dir, &name);
+        // soubor vytvořit hned (create_new) – dvě stahování se stejným názvem si ho nepřepíšou
+        let mut created = None;
+        for _ in 0..20 {
+            let p = unique_path(&dir, &name);
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+                Ok(f) => {
+                    created = Some((p, f));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    eprintln!("[stahování] {}: {e}", p.display());
+                    break;
+                }
+            }
+        }
+        let Some((path, file)) = created else {
+            self.toast("Soubor se nepodařilo uložit do složky Stažené soubory");
+            return;
+        };
         let id = {
             let mut d = lock(&self.store);
             let id = d.next_download;
@@ -1645,7 +1732,7 @@ impl Browser {
         self.toast(&format!("Stahuji {}", path.file_name().map(|f| f.to_string_lossy()).unwrap_or_default()));
         let (url, proxy) = (url.to_string(), self.proxy.clone());
         std::thread::spawn(move || {
-            let ok = download_to(&url, &path, |got, total| {
+            let ok = download_to(&url, &path, file, |got, total| {
                 let _ = proxy.send_event(UserEvent::DlProgress(id, got, total));
             });
             if !ok {
@@ -1714,8 +1801,10 @@ impl Browser {
                         tab.title = url;
                     }
                 }
+                // Started = nový dokument je už potvrzený (commit) → číslo hned, při dokončení znovu
                 if started {
                     self.rotate_login_nonce(id);
+                    self.push_login_nonce(id);
                 } else {
                     self.push_login_nonce(id);
                     self.record_history(id);
@@ -1942,14 +2031,21 @@ fn file_name_from_url(url: &str) -> String {
     let mut name = name.trim().trim_matches('.').trim().to_string();
     // rezervované názvy Windows (CON, NUL, COM1.txt …)
     let stem = name.split('.').next().unwrap_or("").trim().to_ascii_uppercase();
-    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
         || ((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit());
     if reserved {
         name.insert(0, '_');
     }
-    if name.chars().count() > 200 {
-        let ext = name.rsplit_once('.').map(|(_, e)| e.chars().take(16).collect::<String>()).unwrap_or_default();
-        let head: String = name.chars().take(180).collect();
+    // max. ~200 bajtů (Linux/macOS mají limit 255 bajtů, čeština má víc bajtů na znak)
+    if name.len() > 200 {
+        let ext: String = name.rsplit_once('.').map(|(_, e)| e.chars().take(16).collect()).unwrap_or_default();
+        let mut head = String::new();
+        for c in name.chars() {
+            if head.len() + c.len_utf8() > 180 {
+                break;
+            }
+            head.push(c);
+        }
         name = if ext.is_empty() { head } else { format!("{head}.{ext}") };
     }
     if name.is_empty() { "stazeny-soubor".into() } else { name }
@@ -1965,7 +2061,10 @@ fn is_executable_file(path: &Path) -> bool {
     const EXEC: &[&str] = &[
         "exe", "msi", "msix", "appx", "bat", "cmd", "com", "scr", "pif", "ps1", "vbs", "vbe", "js", "jse",
         "wsf", "wsh", "hta", "cpl", "lnk", "jar", "reg", "dll", "app", "pkg", "command", "sh", "run",
-        "appimage", "deb", "rpm", "desktop", "bin", "py", "pl",
+        "appimage", "deb", "rpm", "desktop", "bin", "py", "pl", "url", "website", "application",
+        "appref-ms", "msc", "chm", "iso", "img", "vhd", "vhdx", "xll", "library-ms", "settingcontent-ms",
+        "wsc", "sct", "inf", "scf", "mht", "mhtml", "dmg", "terminal", "tool", "workflow", "scpt",
+        "fileloc", "inetloc", "msp", "gadget", "ps1xml", "psm1", "jnlp",
     ];
     path.extension()
         .map(|e| e.to_string_lossy().to_lowercase())
@@ -1989,7 +2088,7 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
 }
 
 /// Stáhne soubor (vedlejší vlákno). `progress(staženo, celkem)` se volá max. 4× za sekundu.
-fn download_to(url: &str, path: &Path, progress: impl Fn(u64, u64)) -> bool {
+fn download_to(url: &str, path: &Path, mut file: std::fs::File, progress: impl Fn(u64, u64)) -> bool {
     use std::io::{Read, Write};
     let resp = match ureq::get(url).header("User-Agent", "Mozilla/5.0 Ferrox/0.2").call() {
         Ok(r) => r,
@@ -2004,14 +2103,21 @@ fn download_to(url: &str, path: &Path, progress: impl Fn(u64, u64)) -> bool {
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
-    // create_new: nikdy nepřepsat existující soubor (unique_path ho mohl mezitím někdo vytvořit)
-    let Ok(mut file) = std::fs::OpenOptions::new().write(true).create_new(true).open(path) else { return false };
     // Windows: „Mark of the Web“ – soubor z internetu, SmartScreen se před spuštěním zeptá
     #[cfg(windows)]
     {
         let mut ads = path.as_os_str().to_owned();
         ads.push(":Zone.Identifier");
-        let host_url: String = url.chars().filter(|c| !c.is_control()).collect();
+        // bez jména/hesla v adrese a bez parametrů (tokeny) – jako Chrome
+        let host_url = url::Url::parse(url)
+            .map(|mut u| {
+                let _ = u.set_username("");
+                let _ = u.set_password(None);
+                u.set_query(None);
+                u.set_fragment(None);
+                u.to_string()
+            })
+            .unwrap_or_default();
         let _ = std::fs::write(PathBuf::from(ads), format!("[ZoneTransfer]\r\nZoneId=3\r\nHostUrl={host_url}\r\n"));
     }
     let mut reader = resp.into_body().into_with_config().limit(u64::MAX).reader();
@@ -2351,6 +2457,9 @@ fn main() -> wry::Result<()> {
         pending: HashMap::new(),
         login_nonce: HashMap::new(),
         dialog_guard: HashMap::new(),
+        prev_nonce: HashMap::new(),
+        key_guard: HashMap::new(),
+        clipboard: RefCell::new(None),
         next_token: 0x1234_5678_9abc_def0 ^ store::now(),
         last_poll: Instant::now(),
         pw_pending: None,

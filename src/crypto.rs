@@ -23,12 +23,20 @@ const KEY_USER: &str = "trezor-hesel";
 pub struct ProfileKey {
     pub key: Zeroizing<[u8; 32]>,
     pub os_protected: bool,
+    /// Trezor systému, ve kterém je klíč profilu, teď neodpovídá → dočasný klíč jen do paměti.
+    /// Profil se pak NEZAPISUJE (jinak by se uložil klíčem, který po restartu nikdo nemá).
+    pub temporary: bool,
 }
 
 static PROFILE_KEY: OnceLock<ProfileKey> = OnceLock::new();
 
 fn key_file() -> PathBuf {
     data_dir().join("hesla.key")
+}
+
+/// Značka „klíč profilu je v trezoru systému“ (bez ní nejde poznat, že trezor jen dočasně neodpovídá).
+fn keyring_marker() -> PathBuf {
+    data_dir().join("klic-v-trezoru-systemu")
 }
 
 pub fn to_hex(bytes: &[u8]) -> String {
@@ -89,7 +97,8 @@ fn load_profile_key() -> ProfileKey {
                 Ok(hex) => {
                     let hex = Zeroizing::new(hex);
                     if let Some(key) = from_hex(&hex).and_then(|b| to_key(&b)) {
-                        return ProfileKey { key, os_protected: true };
+                        let _ = fs::write(keyring_marker(), b"1");
+                        return ProfileKey { key, os_protected: true, temporary: false };
                     }
                 }
                 Err(keyring::Error::NoEntry) => {
@@ -102,16 +111,23 @@ fn load_profile_key() -> ProfileKey {
                     let hex = Zeroizing::new(to_hex(key.as_ref()));
                     if entry.set_password(&hex).is_ok() && entry.get_password().is_ok() {
                         let _ = fs::remove_file(key_file());
-                        return ProfileKey { key, os_protected: true };
+                        let _ = fs::write(keyring_marker(), b"1");
+                        return ProfileKey { key, os_protected: true, temporary: false };
                     }
                 }
-                Err(e) => eprintln!("[šifrování] trezor systému není dostupný: {e}"),
+                Err(e) => {
+                    eprintln!("[šifrování] trezor systému není dostupný: {e}");
+                    if keyring_marker().exists() && !key_file().exists() {
+                        eprintln!("[šifrování] klíč profilu je v trezoru systému – tento běh profil neukládá");
+                        return ProfileKey { key: random_key(), os_protected: false, temporary: true };
+                    }
+                }
             }
         }
     }
     // 2) záloha: soubor s klíčem (čitelný jen pro aktuálního uživatele)
     if let Some(key) = fs::read_to_string(key_file()).ok().and_then(|h| from_hex(&h)).and_then(|b| to_key(&b)) {
-        return ProfileKey { key, os_protected: false };
+        return ProfileKey { key, os_protected: false, temporary: false };
     }
     let key = random_key();
     {
@@ -128,7 +144,7 @@ fn load_profile_key() -> ProfileKey {
             let _ = f.write_all(to_hex(key.as_ref()).as_bytes());
         }
     }
-    ProfileKey { key, os_protected: false }
+    ProfileKey { key, os_protected: false, temporary: false }
 }
 
 /// Zašifruje data klíčem. Formát: `magic(4) | nonce(12) | šifrovaný text + tag(16)`.
@@ -156,6 +172,9 @@ pub fn open_with(key: &[u8; 32], magic: &[u8; 4], data: &[u8]) -> Option<Zeroizi
 
 /// Soubory profilu (historie, záložky…) klíčem profilu.
 pub fn seal(plain: &[u8]) -> Option<Vec<u8>> {
+    if profile_key().temporary {
+        return None; // dočasný klíč → nic nepřepsat
+    }
     seal_with(&profile_key().key, b"FRXE", plain)
 }
 

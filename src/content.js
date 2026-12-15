@@ -5,6 +5,14 @@
   if (window.__ferrox) return;
   window.__ferrox = true;
 
+  // tajné číslo od Ferroxu pro zprávy o heslech – jen v tomto uzávěru, skript stránky ho nepřečte
+  let N = '';
+  try {
+    Object.defineProperty(window, '__ferroxSetN', {
+      value: (n) => { N = String(n || ''); }, writable: false, configurable: false, enumerable: false,
+    });
+  } catch (_) {}
+
   const post = (msg) => {
     try { window.ipc.postMessage(JSON.stringify(msg)); } catch (_) {}
   };
@@ -131,7 +139,7 @@
     const key = username + '\u0000' + pw.value;
     if (key === lastSent) return;
     lastSent = key;
-    postNow({ t: 'login_save', origin: location.origin, username, password: pw.value, n: window.__ferroxN || '' });
+    postNow({ t: 'login_save', origin: location.origin, username, password: pw.value, n: N });
   };
   addEventListener('submit', capture, true);
   addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target && e.target.type === 'password') capture(); }, true);
@@ -158,7 +166,7 @@
     if (!logins || !logins.length) return;
     for (const pw of pwFields()) {
       // jen viditelná pole (do skrytých by heslo „vyplnil“ jen podvodný formulář)
-      if (pw.value || pw.dataset.ferroxFilled || pw.offsetParent === null) continue;
+      if (pw.value || pw.dataset.ferroxFilled || !pw.getClientRects().length) continue;
       const user = userFieldFor(pw);
       const typed = user && user.value.trim();
       const login = (typed && logins.find((l) => l.username === typed)) || logins[0];
@@ -180,10 +188,11 @@
     lookForLogin();
   };
   addEventListener('pointerdown', (e) => { if (e.isTrusted) onUserField(e.target); }, true);
+  addEventListener('mousedown', (e) => { if (e.isTrusted) onUserField(e.target); }, true);
   addEventListener('keyup', (e) => { if (e.isTrusted && e.key === 'Tab') onUserField(document.activeElement); }, true);
   const lookForLogin = () => {
     if (!userWants || !pwFields().length) return;
-    if (!asked) { asked = true; post({ t: 'login_query', origin: location.origin }); }
+    if (!asked) { if (!N) return; asked = true; post({ t: 'login_query', origin: location.origin, n: N }); }
     else fill();
   };
 

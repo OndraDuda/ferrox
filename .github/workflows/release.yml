@@ -113,7 +113,7 @@ jobs:
         run: |
           sudo apt-get install -y xvfb dbus-x11 libfuse2
           export HOME=$(mktemp -d)
-          xvfb-run -a dbus-run-session ./dist/Ferrox-x86_64.AppImage https://example.com > ferrox.log 2>&1 &
+          APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a dbus-run-session ./dist/Ferrox-x86_64.AppImage https://example.com > ferrox.log 2>&1 &
           sleep 30
           cat ferrox.log
           pgrep -x ferrox || { echo "Ferrox po spuštění spadl"; exit 1; }
@@ -171,6 +171,7 @@ jobs:
       # podepsaný záznam, že soubory postavil tento workflow z tohoto commitu
       # (ověření: gh attestation verify Ferrox-Setup.exe -R OndraDuda/ferrox)
       - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        continue-on-error: true
         with:
           subject-path: |
             dist/Ferrox-Setup.exe
