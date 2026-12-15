@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>Ferrox</title>
+<style>/*FONTS*/</style>
 <style>
   :root {
     --font: "DM Sans", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
@@ -154,6 +155,9 @@
   const TOKEN = /*TOKEN*/"";
 
   const $app = document.getElementById('app');
+  // odpověď Ferroxu na „zobrazit heslo“ (volá ji Rust jen do této interní stránky)
+  let revealCb = null;
+  Object.defineProperty(window, '__ferroxReveal', { value: (p) => { const cb = revealCb; revealCb = null; if (cb) cb(p); } });
   const api = (cmd, args = {}) => {
     try { window.ipc.postMessage(JSON.stringify({ ...args, t: 'api', cmd, token: TOKEN })); } catch (_) {}
   };
@@ -181,10 +185,8 @@
     const h = host(u);
     const box = el('div', { class: 'fav' });
     if (!h) { box.textContent = '•'; return box; }
-    const img = new Image();
-    img.src = 'https://icons.duckduckgo.com/ip3/' + h + '.ico';
-    img.onerror = () => { img.remove(); box.textContent = (title || h).trim().charAt(0).toUpperCase(); };
-    box.append(img);
+    // jen písmeno – seznam webů (historie, hesla) nikam neposíláme kvůli ikonkám
+    box.textContent = (title || h).trim().charAt(0).toUpperCase();
     return box;
   };
   const fmtBytes = (n) => n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(0) + ' kB'
@@ -311,10 +313,17 @@
       for (const l of shown) {
         const pw = el('div', { class: 'u', style: 'font-family:ui-monospace,monospace;letter-spacing:.1em' }, '••••••••••');
         let shownPw = false;
-        const eye = el('button', { class: 'icon-btn', title: 'Zobrazit heslo', html: ICON.eye, onclick: () => {
-          shownPw = !shownPw; pw.textContent = shownPw ? l.password : '••••••••••'; pw.style.letterSpacing = shownPw ? '0' : '.1em';
+        const hide = () => { shownPw = false; pw.textContent = '••••••••••'; pw.style.letterSpacing = '.1em'; };
+        const eye = el('button', { class: 'icon-btn', title: 'Zobrazit heslo', html: ICON.eye, onclick: (e) => {
+          e.preventDefault();
+          if (shownPw) { hide(); return; }
+          // heslo pošle Ferrox až teď (ve stránce není uložené) a za 30 s se zase schová
+          revealCb = (p) => { shownPw = true; pw.textContent = p; pw.style.letterSpacing = '0'; setTimeout(hide, 30000); };
+          api('reveal_password', { origin: l.origin, username: l.username });
         } });
-        const copy = el('button', { class: 'icon-btn', title: 'Zkopírovat heslo', html: ICON.copy, onclick: () => api('copy', { text: l.password }) });
+        const copy = el('button', { class: 'icon-btn', title: 'Zkopírovat heslo', html: ICON.copy, onclick: (e) => {
+          e.preventDefault(); api('copy_password', { origin: l.origin, username: l.username });
+        } });
         const rm = el('button', { class: 'icon-btn', title: 'Smazat', html: ICON.trash, onclick: () => {
           if (!confirm('Smazat uložené heslo pro ' + host(l.origin) + '?')) return;
           api('delete_login', { origin: l.origin, username: l.username }); items = items.filter((x) => x !== l); draw();
@@ -364,7 +373,8 @@
           el('button', { class: 'btn primary', onclick: () => {
             if (a.value.length < 8) { msg.textContent = 'Heslo musí mít aspoň 8 znaků.'; return; }
             if (a.value !== b.value) { msg.textContent = 'Hesla se neshodují.'; return; }
-            api('vault_set_master', { password: a.value }); a.value = b.value = '';
+            if (!cur.value) { msg.textContent = 'Zadej i současné hlavní heslo (pole níže).'; cur.focus(); return; }
+            api('vault_set_master', { password: a.value, current: cur.value }); a.value = b.value = cur.value = '';
           } }, 'Změnit hlavní heslo')),
         el('div', { style: 'height:14px' }),
         el('div', { style: 'display:flex;gap:10px' }, cur,

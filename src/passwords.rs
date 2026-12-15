@@ -168,10 +168,20 @@ impl Vault {
         if self.is_locked() || password.chars().count() < 8 {
             return false;
         }
+        let (old_mode, old_salt, old_wrapped) = (self.mode, self.salt, self.wrapped.clone());
         self.mode = MODE_MASTER;
         self.salt = random_bytes();
         self.pending_master = Some(Zeroizing::new(password.to_string()));
-        self.save()
+        if self.save() {
+            return true;
+        }
+        // uložení selhalo → nechat trezor přesně jak byl (jinak by po restartu chtěl heslo,
+        // které se nikam neuložilo)
+        self.mode = old_mode;
+        self.salt = old_salt;
+        self.wrapped = old_wrapped;
+        self.pending_master = None;
+        false
     }
 
     /// Zruší hlavní heslo (ověří ho) → trezor zase chrání trezor systému.
@@ -180,11 +190,20 @@ impl Vault {
             return true;
         }
         let Some(kek) = derive_key(password, &self.salt) else { return false };
-        if unwrap(&kek, &self.wrapped, MODE_MASTER).is_none() {
+        let Some(key) = unwrap(&kek, &self.wrapped, MODE_MASTER) else { return false };
+        // zamčený trezor nejdřív odemknout (bez datového klíče by uložení selhalo a v paměti
+        // by zůstal přepnutý režim → příští uložení by tiše zrušilo ochranu heslem)
+        if self.is_locked() && !self.unlock_with(key) {
             return false;
         }
+        let old_wrapped = self.wrapped.clone();
         self.mode = MODE_OS;
-        self.save_with_kek(Some(crypto::profile_key().key.clone()))
+        if self.save_with_kek(Some(crypto::profile_key().key.clone())) {
+            return true;
+        }
+        self.mode = MODE_MASTER;
+        self.wrapped = old_wrapped;
+        false
     }
 
     fn save(&mut self) -> bool {
@@ -236,6 +255,23 @@ impl Vault {
             return fs::rename(&tmp, &self.path).is_ok();
         }
         false
+    }
+
+    /// Ověří hlavní heslo (bez změny stavu).
+    pub fn verify_master(&self, password: &str) -> bool {
+        self.has_master()
+            && derive_key(password, &self.salt).is_some_and(|kek| unwrap(&kek, &self.wrapped, MODE_MASTER).is_some())
+    }
+
+    /// Heslo jednoho uloženého přihlášení (jen když je trezor odemčený).
+    pub fn password_of(&self, origin: &str, username: &str) -> Option<Zeroizing<String>> {
+        if self.is_locked() {
+            return None;
+        }
+        self.logins
+            .iter()
+            .find(|l| l.origin == origin && l.username == username)
+            .map(|l| Zeroizing::new(l.password.clone()))
     }
 
     pub fn for_origin(&self, origin: &str) -> Vec<&Login> {

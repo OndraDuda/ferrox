@@ -216,6 +216,9 @@ Section "Uninstall"
   DeleteRegKey HKCU "Software\${APP}"
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 
-  MessageBox MB_YESNO|MB_ICONQUESTION "Smazat i tvoje data (záložky, přihlášení, historii, nastavení)?" /SD IDNO IDNO +2
+  MessageBox MB_YESNO|MB_ICONQUESTION "Smazat i tvoje data (záložky, přihlášení, historii, nastavení, uložená hesla)?" /SD IDNO IDNO keep_data
     RMDir /r "$LOCALAPPDATA\${APP}"
+    ; klíč trezoru ve Správci přihlašovacích údajů Windows (keyring: cíl „uživatel.služba“)
+    nsExec::Exec 'cmdkey /delete:trezor-hesel.${APP}'
+  keep_data:
 SectionEnd

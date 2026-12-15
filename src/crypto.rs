@@ -69,7 +69,23 @@ fn load_profile_key() -> ProfileKey {
     // 1) trezor operačního systému
     if std::env::var_os("FERROX_NO_KEYRING").is_none() {
         if let Ok(entry) = keyring::Entry::new(SERVICE, KEY_USER) {
-            match entry.get_password() {
+            // Profil už je zašifrovaný klíčem ze systému, ale trezor systému teď neodpovídá
+            // (např. Secret Service se po přihlášení ještě nespustil) → chvíli počkat a zkusit
+            // znovu; jinak by vznikl nový klíč a stará data by nešla přečíst.
+            let profile_exists = fs::read_dir(data_dir())
+                .map(|d| d.flatten().any(|e| e.path().extension().is_some_and(|x| x == "bin")))
+                .unwrap_or(false);
+            let mut result = entry.get_password();
+            if profile_exists && !key_file().exists() {
+                for _ in 0..5 {
+                    if !matches!(result, Err(ref e) if !matches!(e, keyring::Error::NoEntry)) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(800));
+                    result = entry.get_password();
+                }
+            }
+            match result {
                 Ok(hex) => {
                     let hex = Zeroizing::new(hex);
                     if let Some(key) = from_hex(&hex).and_then(|b| to_key(&b)) {

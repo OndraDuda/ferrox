@@ -16,6 +16,13 @@ use serde_json::json;
 
 pub const NEWTAB_HTML: &str = include_str!("newtab.html");
 pub const PAGES_HTML: &str = include_str!("pages.html");
+/// Písma vložená přímo do stránek (data: URI) – žádné Google Fonts, fungují offline.
+pub const FONTS_CSS: &str = include_str!("fonts.css");
+
+/// Doplní do HTML přibalená písma (značka `/*FONTS*/`).
+pub fn with_fonts(html: &str) -> String {
+    html.replacen("/*FONTS*/", FONTS_CSS, 1)
+}
 
 pub const SERVO_BASE: &str = "https://ferrox.internal/";
 // `localhost` – na Windows z toho wry udělá `http://ferrox.localhost/`, což nikdy nevede na
@@ -170,7 +177,8 @@ pub fn render(page: &str, data: &Data, total_blocked: u64, engine: EngineKind) -
             .replace("/*TOTAL*/0", &total_blocked.to_string())
             .replace("/*SEARCH*/\"https://www.google.com/search?q=\"", &js(&json!(data.search_url())))
             .replace("/*ENGINE*/\"servo\"", &js(&json!(engine)))
-            .replace("/*TOKEN*/\"\"", &js(&json!(api_token()))),
+            .replace("/*TOKEN*/\"\"", &js(&json!(api_token())))
+            .replacen("/*FONTS*/", FONTS_CSS, 1),
         _ => {
             let payload = page_data(page, data, total_blocked);
             PAGES_HTML
@@ -178,6 +186,7 @@ pub fn render(page: &str, data: &Data, total_blocked: u64, engine: EngineKind) -
                 .replace("/*DATA*/{}", &js(&payload))
                 .replace("/*ENGINE*/\"servo\"", &js(&json!(engine)))
                 .replace("/*TOKEN*/\"\"", &js(&json!(api_token())))
+                .replacen("/*FONTS*/", FONTS_CSS, 1)
         }
     }
 }
@@ -210,6 +219,8 @@ fn page_data(page: &str, data: &Data, total_blocked: u64) -> serde_json::Value {
                 Some(v) => {
                     let mut l: Vec<_> = v.logins.iter().collect();
                     l.sort_by(|a, b| a.origin.cmp(&b.origin).then(a.username.cmp(&b.username)));
+                    // bez hesel – stránka si heslo vyžádá až po kliknutí (zobrazit / zkopírovat)
+                    let l: Vec<_> = l.iter().map(|x| json!({ "origin": x.origin, "username": x.username })).collect();
                     (json!(l), v.is_locked(), v.has_master())
                 }
                 None => (json!([]), false, false),

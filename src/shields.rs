@@ -101,6 +101,14 @@ pub fn data_dir() -> PathBuf {
         }
     }
     let _ = fs::create_dir_all(&dir);
+    // profil (historie, hesla, cookies Serva) jen pro vlastníka
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::metadata(&dir).is_ok_and(|m| m.permissions().mode() & 0o077 != 0) {
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+    }
     dir
 }
 

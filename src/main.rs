@@ -150,6 +150,8 @@ struct Browser {
     /// tajné číslo pro každou kartu – dostane ho jen hlavní rám stránky; `login_save` bez něj
     /// (např. z reklamního iframe) se zahodí
     login_nonce: HashMap<u32, String>,
+    /// ochrana proti zahlcení dialogy (`for(;;) alert(1)`): karta → (začátek okna, počet)
+    dialog_guard: HashMap<u32, (Instant, u32)>,
     /// poslední práce s trezorem hesel (automatické zamknutí po nečinnosti)
     vault_used: Instant,
     /// kdy jsme naposledy připomněli zamčený trezor
@@ -502,6 +504,7 @@ impl Browser {
         };
         self.pending.retain(|_, (tab, _)| *tab != id);
         self.login_nonce.remove(&id);
+        self.dialog_guard.remove(&id);
         self.tabs.remove(idx); // drop WebView = zavření
         self.shields.remove_tab(id);
         #[cfg(not(windows))]
@@ -907,7 +910,7 @@ impl Browser {
                 }
             }
             // akce z interních stránek – jen z nich, ne z cizích webů
-            "api" if is_privileged(&tab_url) && pages::api_token_ok(msg["token"].as_str().unwrap_or("")) => self.api(&msg),
+            "api" if is_privileged(&tab_url) && pages::api_token_ok(msg["token"].as_str().unwrap_or("")) => self.api(id, &msg),
             _ => {}
         }
         true
@@ -1023,6 +1026,24 @@ impl Browser {
         }
     }
 
+    /// Zkopíruje text (heslo) do schránky a po 30 s ho smaže, pokud tam pořád je.
+    fn copy_secret(&self, text: zeroize::Zeroizing<String>) {
+        match arboard::Clipboard::new().and_then(|mut c| c.set_text(text.as_str())) {
+            Ok(()) => {
+                self.toast("Zkopírováno do schránky – za 30 s se smaže");
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(30));
+                    if let Ok(mut c) = arboard::Clipboard::new() {
+                        if c.get_text().ok().as_deref() == Some(text.as_str()) {
+                            let _ = c.set_text(String::new());
+                        }
+                    }
+                });
+            }
+            Err(e) => eprintln!("[schránka] {e}"),
+        }
+    }
+
     /// Nová stránka v kartě → nové tajné číslo pro `login_save` (staré přestane platit).
     fn rotate_login_nonce(&mut self, id: u32) {
         let n = crypto::to_hex(&crypto::random_bytes::<16>());
@@ -1051,7 +1072,7 @@ impl Browser {
         }
     }
 
-    fn api(&mut self, msg: &Value) {
+    fn api(&mut self, tab_id: u32, msg: &Value) {
         let s = |k: &str| msg[k].as_str().unwrap_or("").to_string();
         match msg["cmd"].as_str().unwrap_or("") {
             "unbookmark" => {
@@ -1152,9 +1173,30 @@ impl Browser {
             }
             "vault_set_master" => {
                 let password = zeroize::Zeroizing::new(s("password"));
+                let current = zeroize::Zeroizing::new(s("current"));
+                // změna existujícího hlavního hesla jen se současným heslem
+                let allowed = lock(&self.store).vault.as_ref().is_some_and(|v| !v.has_master() || v.verify_master(&current));
+                if !allowed {
+                    self.toast("Špatné současné hlavní heslo");
+                    return;
+                }
                 let ok = lock(&self.store).vault.as_mut().is_some_and(|v| v.set_master(&password));
-                self.toast(if ok { "Hlavní heslo nastaveno – trezor je chráněný Argon2id" } else { "Hlavní heslo musí mít aspoň 8 znaků" });
+                self.toast(if ok { "Hlavní heslo nastaveno – trezor je chráněný Argon2id" } else { "Hlavní heslo se nepodařilo nastavit (aspoň 8 znaků)" });
                 self.after_vault_change();
+            }
+            "reveal_password" | "copy_password" => {
+                let pw = lock(&self.store).vault.as_ref().and_then(|v| v.password_of(&s("origin"), &s("username")));
+                let Some(pw) = pw else {
+                    self.toast("Trezor je zamčený");
+                    return;
+                };
+                self.vault_used = Instant::now();
+                if msg["cmd"] == "copy_password" {
+                    self.copy_secret(pw);
+                } else {
+                    let arg = serde_json::to_string(pw.as_str()).unwrap_or_default();
+                    self.eval_in_tab(tab_id, &format!("window.__ferroxReveal && __ferroxReveal({arg})"));
+                }
             }
             "vault_remove_master" => {
                 let password = zeroize::Zeroizing::new(s("password"));
@@ -1168,24 +1210,7 @@ impl Browser {
                     v.remove(&s("origin"), &s("username"));
                 }
             }
-            "copy" => {
-                let text = zeroize::Zeroizing::new(s("text"));
-                match arboard::Clipboard::new().and_then(|mut c| c.set_text(text.as_str())) {
-                    Ok(()) => {
-                        self.toast("Zkopírováno do schránky – za 30 s se smaže");
-                        // heslo nenechávat ve schránce napořád
-                        std::thread::spawn(move || {
-                            std::thread::sleep(Duration::from_secs(30));
-                            if let Ok(mut c) = arboard::Clipboard::new() {
-                                if c.get_text().ok().as_deref() == Some(text.as_str()) {
-                                    let _ = c.set_text(String::new());
-                                }
-                            }
-                        });
-                    }
-                    Err(e) => eprintln!("[schránka] {e}"),
-                }
-            }
+            "copy" => self.copy_secret(zeroize::Zeroizing::new(s("text"))),
             "remove_pw_never" => {
                 let origin = s("origin");
                 let mut d = lock(&self.store);
@@ -1368,6 +1393,26 @@ impl Browser {
             }
             C::SimpleDialog(dialog) => {
                 use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+                // víc než 3 dialogy za 15 s z jedné karty → další tiše zavřít (jinak by stránka
+                // nekonečnou smyčkou alert() zablokovala celý prohlížeč)
+                let now = Instant::now();
+                let guard = self.dialog_guard.entry(id).or_insert((now, 0));
+                if guard.0.elapsed() > Duration::from_secs(15) {
+                    *guard = (now, 0);
+                }
+                guard.1 += 1;
+                if guard.1 > 3 {
+                    let first_block = guard.1 == 4;
+                    match dialog {
+                        SimpleDialog::Alert(a) => a.confirm(),
+                        SimpleDialog::Confirm(c) => c.dismiss(),
+                        SimpleDialog::Prompt(p) => p.dismiss(),
+                    }
+                    if first_block {
+                        self.toast("Stránka otevírá příliš mnoho dialogů – další jsem zablokoval");
+                    }
+                    return;
+                }
                 let title = if host.is_empty() { "Stránka říká".to_string() } else { format!("{host} říká") };
                 match dialog {
                     SimpleDialog::Alert(a) => {
@@ -2196,12 +2241,26 @@ fn main() -> wry::Result<()> {
     let size = window.inner_size().to_logical::<f64>(scale);
     let mut web_context = WebContext::new(Some(shields::data_dir().join("WebView2")));
     let p_ui = proxy.clone();
+    let p_ui_nav = proxy.clone();
     let ui = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_bounds(Rect {
             position: LogicalPosition::new(0.0, 0.0).into(),
             size: WryLogicalSize::new(size.width, UI_HEIGHT).into(),
         })
-        .with_html(UI_HTML)
+        .with_html(pages::with_fonts(UI_HTML))
+        // lišta je privilegovaná stránka – nikdy ji nenahradit webem (např. přetažený odkaz);
+        // odkaz se místo toho otevře v nové kartě
+        .with_navigation_handler(move |url| {
+            let lower = url.to_ascii_lowercase();
+            let web = lower.starts_with("http:") || lower.starts_with("https:");
+            if web || lower.starts_with("file:") || lower.starts_with("ftp:") {
+                if web {
+                    let _ = p_ui_nav.send_event(UserEvent::OpenTab(url));
+                }
+                return false;
+            }
+            true
+        })
         .with_background_color((13, 13, 17, 255))
         .with_devtools(cfg!(debug_assertions))
         .with_hotkeys_zoom(false)
@@ -2291,6 +2350,7 @@ fn main() -> wry::Result<()> {
         pointer_queue,
         pending: HashMap::new(),
         login_nonce: HashMap::new(),
+        dialog_guard: HashMap::new(),
         next_token: 0x1234_5678_9abc_def0 ^ store::now(),
         last_poll: Instant::now(),
         pw_pending: None,

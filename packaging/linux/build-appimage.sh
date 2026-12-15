@@ -19,11 +19,15 @@ cp assets/icon.png "$APPDIR/ferrox.png"
 cp assets/icon.png "$APPDIR/usr/share/icons/hicolor/256x256/apps/ferrox.png"
 ln -sf ferrox.png "$APPDIR/.DirIcon"
 
-# oficiální AppImage runtime (type2)
-RUNTIME=target/appimage-runtime-x86_64
+# oficiální AppImage runtime (type2) – pevná verze + kontrola otisku
+RUNTIME_TAG=20251108
+RUNTIME_SHA256=2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
+RUNTIME=target/appimage-runtime-x86_64-$RUNTIME_TAG
 if [ ! -f "$RUNTIME" ]; then
-  curl -fsSL -o "$RUNTIME" https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64
+  curl -fsSL -o "$RUNTIME.part" "https://github.com/AppImage/type2-runtime/releases/download/$RUNTIME_TAG/runtime-x86_64"
+  mv "$RUNTIME.part" "$RUNTIME"
 fi
+echo "$RUNTIME_SHA256  $RUNTIME" | sha256sum -c - || { rm -f "$RUNTIME"; echo "AppImage runtime má jiný otisk!"; exit 1; }
 
 mkdir -p dist
 mksquashfs "$APPDIR" target/Ferrox.squashfs -root-owned -noappend -comp zstd -quiet

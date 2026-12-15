@@ -148,15 +148,17 @@
     input.dispatchEvent(new Event('change', { bubbles: true }));
   };
   let logins = null;
-  // Rust zavolá __ferroxFill([{username, password}]) jen pro přesně tento původ
-  window.__ferroxFill = (list) => {
-    logins = list || [];
-    fill();
-  };
+  // Rust zavolá __ferroxFill([{username, password}]) jen pro přesně tento původ.
+  // Nepřepisovatelné – skript stránky si ji nemůže podstrčit a hesla odchytit.
+  Object.defineProperty(window, '__ferroxFill', {
+    value: (list) => { logins = list || []; fill(); },
+    writable: false, configurable: false, enumerable: false,
+  });
   const fill = () => {
     if (!logins || !logins.length) return;
     for (const pw of pwFields()) {
-      if (pw.value || pw.dataset.ferroxFilled) continue;
+      // jen viditelná pole (do skrytých by heslo „vyplnil“ jen podvodný formulář)
+      if (pw.value || pw.dataset.ferroxFilled || pw.offsetParent === null) continue;
       const user = userFieldFor(pw);
       const typed = user && user.value.trim();
       const login = (typed && logins.find((l) => l.username === typed)) || logins[0];
@@ -166,9 +168,21 @@
       pw.style.backgroundColor = 'rgba(255,106,61,.10)';
     }
   };
+  // Hesla se vyplní až po akci uživatele (klik / Tab do přihlašovacího pole), ne samy při
+  // načtení – jinak by je skrytý formulář přidaný cizím skriptem dostal bez vědomí uživatele.
   let asked = false;
+  let userWants = false;
+  const isLoginField = (t) => t && t.tagName === 'INPUT' &&
+    (t.type === 'password' || pwFields().some((pw) => userFieldFor(pw) === t));
+  const onUserField = (t) => {
+    if (!isLoginField(t)) return;
+    userWants = true;
+    lookForLogin();
+  };
+  addEventListener('pointerdown', (e) => { if (e.isTrusted) onUserField(e.target); }, true);
+  addEventListener('keyup', (e) => { if (e.isTrusted && e.key === 'Tab') onUserField(document.activeElement); }, true);
   const lookForLogin = () => {
-    if (!pwFields().length) return;
+    if (!userWants || !pwFields().length) return;
     if (!asked) { asked = true; post({ t: 'login_query', origin: location.origin }); }
     else fill();
   };
