@@ -2446,6 +2446,13 @@ fn main() -> wry::Result<()> {
         let fixed = gtk::Fixed::new();
         let vbox = window.default_vbox().expect("GTK okno");
         vbox.pack_start(&fixed, true, true, 0);
+        // tmavé pozadí okna – je vidět v 5px okraji pro roztahování (jinak bílý rámeček)
+        let css = gtk::CssProvider::new();
+        if css.load_from_data(b"window, window * { background-color: #0d0d11; }").is_ok() {
+            if let Some(screen) = gtk::prelude::GtkWindowExt::screen(window.gtk_window()) {
+                gtk::StyleContext::add_provider_for_screen(&screen, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+            }
+        }
         fixed.show_all();
         fixed
     };
