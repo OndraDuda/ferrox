@@ -99,3 +99,24 @@ pub fn install(webview: &wry::WebView, shields: Rc<Shields>, tab_id: u32) -> win
     }
     Ok(())
 }
+
+/// Video / stránka chce celou obrazovku (`element.requestFullscreen()`).
+/// WebView2 to jen oznámí – okno a rozložení musí přepnout prohlížeč sám.
+pub fn on_fullscreen(webview: &wry::WebView, f: impl Fn(bool) + 'static) -> windows::core::Result<()> {
+    let core = webview.webview();
+    let mut token = 0i64;
+    unsafe {
+        core.add_ContainsFullScreenElementChanged(
+            &webview2_com::ContainsFullScreenElementChangedEventHandler::create(Box::new(move |sender, _| {
+                if let Some(sender) = sender {
+                    let mut full = windows::core::BOOL::default();
+                    sender.ContainsFullScreenElement(&mut full)?;
+                    f(full.as_bool());
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+    }
+    Ok(())
+}

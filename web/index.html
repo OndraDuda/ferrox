@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ferrox — prohlížeč s vlastním enginem, trezorem hesel a blokováním reklam</title>
+<meta name="description" content="Ferrox – prohlížeč napsaný v Rustu s vlastním enginem Servo, šifrovaným trezorem hesel a vestavěným blokováním reklam a trackerů. Zdarma pro Windows, macOS a Linux.">
+<meta property="og:title" content="Ferrox – prohlížeč v Rustu">
+<meta property="og:image" content="https://dudaondrej.eu/ferrox/assets/nahled.png">
+<meta property="og:url" content="https://dudaondrej.eu/ferrox/">
+<meta property="og:type" content="website">
+<link rel="icon" href="/ferrox/assets/icon.png">
+<link rel="stylesheet" href="/fonts/fonts.css">
+<link rel="canonical" href="https://dudaondrej.eu/ferrox/">
+<style>
+  :root {
+    --font-display: "Space Grotesk", "Segoe UI", sans-serif;
+    --font-text: "DM Sans", "Segoe UI", sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, monospace;
+    --bg: #0c0c10; --surface: #15151b; --text: #f2f0ee; --muted: #a19ea9; --dim: #6c6975;
+    --line: rgba(255,255,255,.08); --line-2: rgba(255,255,255,.14);
+    --acc: #ff6a3d; --acc-soft: #ffa070; --acc-deep: #e5482a; --acc-rgb: 255,106,61; --on-acc: #1a0a04;
+    --r-card: 22px; --r-xl: 28px;
+    --ease: cubic-bezier(.2,.8,.2,1); --ease-out: cubic-bezier(.22,1,.36,1);
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html { scroll-behavior: smooth; }
+  body { background: var(--bg); color: var(--text); font: 16px/1.65 var(--font-text); -webkit-font-smoothing: antialiased; overflow-x: hidden; }
+  a { color: inherit; }
+  ::selection { background: var(--acc); color: var(--on-acc); }
+  :focus-visible { outline: 2px solid var(--acc-soft); outline-offset: 3px; border-radius: 8px; }
+  * { scrollbar-width: thin; scrollbar-color: var(--acc-deep) var(--bg); }
+
+  /* nav */
+  .nav { position: fixed; top: 12px; left: 50%; transform: translateX(-50%); z-index: 100; width: calc(100% - 32px); max-width: 1120px; height: 62px;
+    display: flex; align-items: center; gap: 20px; padding: 0 12px 0 20px; border-radius: 999px;
+    background: rgba(20,20,26,.7); border: 1px solid var(--line); backdrop-filter: blur(22px) saturate(1.4);
+    box-shadow: 0 10px 40px -10px rgba(0,0,0,.6), 0 1px 0 rgba(var(--acc-rgb),.12); }
+  .brand { display: flex; align-items: center; gap: 10px; font: 700 17px var(--font-display); letter-spacing: -.02em; text-decoration: none; margin-right: auto; }
+  .brand img { width: 30px; height: 30px; }
+  .nav a.link { color: var(--muted); text-decoration: none; font-size: .8rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; padding: 6px 12px; border-radius: 999px; transition: color .2s, background .2s; }
+  .nav a.link:hover { color: var(--text); background: rgba(255,255,255,.06); }
+
+  /* tlačítka */
+  .btn { position: relative; overflow: hidden; display: inline-flex; align-items: center; gap: 10px; padding: 0 26px; height: 54px; border-radius: 999px;
+    font: 700 15px var(--font-text); text-decoration: none; border: 1px solid transparent; cursor: pointer;
+    transition: transform .25s var(--ease), box-shadow .25s, background .25s; }
+  .btn:hover { transform: translateY(-2px); }
+  .btn:active { transform: scale(.98); }
+  .btn svg { width: 19px; height: 19px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .btn-primary { color: var(--on-acc); background: linear-gradient(135deg, var(--acc-soft), var(--acc) 45%, var(--acc-deep));
+    box-shadow: 0 12px 34px -10px rgba(var(--acc-rgb),.8), inset 0 1px 0 rgba(255,255,255,.4); }
+  .btn-primary:hover { box-shadow: 0 18px 44px -10px rgba(var(--acc-rgb),.95), inset 0 1px 0 rgba(255,255,255,.4); }
+  .btn-primary::after { content: ""; position: absolute; inset: 0; pointer-events: none;
+    background: linear-gradient(110deg, transparent 30%, rgba(255,255,255,.45) 50%, transparent 70%) -120% 0/200% 100% no-repeat; transition: background-position .7s var(--ease); }
+  .btn-primary:hover::after { background-position: 120% 0; }
+  .btn-glass { background: rgba(255,255,255,.06); border-color: var(--line-2); color: var(--text); backdrop-filter: blur(10px); }
+  .btn-glass:hover { background: rgba(255,255,255,.1); }
+  .btn-sm { height: 42px; padding: 0 18px; font-size: 14px; }
+
+  /* hero */
+  .hero { position: relative; overflow: hidden; padding: clamp(130px,16vw,190px) 24px 90px; text-align: center; }
+  .hero-bg { position: absolute; inset: 0; z-index: -1;
+    background: radial-gradient(800px 500px at 20% 0%, rgba(var(--acc-rgb),.28), transparent 60%),
+                radial-gradient(700px 500px at 90% 20%, rgba(124,92,255,.22), transparent 60%); }
+  .hero-grid { position: absolute; inset: 0; z-index: -1; background-size: 56px 56px;
+    background-image: linear-gradient(rgba(255,255,255,.03) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,.03) 1px, transparent 1px);
+    -webkit-mask-image: radial-gradient(60% 55% at 50% 30%, #000, transparent 80%); mask-image: radial-gradient(60% 55% at 50% 30%, #000, transparent 80%); }
+  .badge { display: inline-flex; align-items: center; gap: 8px; padding: 7px 16px; border-radius: 999px; margin-bottom: 26px;
+    background: rgba(var(--acc-rgb),.12); border: 1px solid rgba(var(--acc-rgb),.32); color: var(--acc-soft);
+    font-size: .72rem; font-weight: 700; letter-spacing: .14em; text-transform: uppercase; animation: up .6s var(--ease-out) both; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: #4ade80; box-shadow: 0 0 0 3px rgba(74,222,128,.18); animation: pulse 2.6s ease-in-out infinite; }
+  h1 { font: 700 clamp(2.8rem, 7vw, 5.4rem)/1.02 var(--font-display); letter-spacing: -.045em; max-width: 900px; margin: 0 auto 22px; animation: up .7s var(--ease-out) .1s both; }
+  h1 em { font-style: normal; color: var(--acc); } /* plná barva – Servo (engine Ferroxu) zatím neumí background-clip: text */
+  .lead { color: var(--muted); font-size: 1.12rem; max-width: 600px; margin: 0 auto 38px; animation: up .7s var(--ease-out) .2s both; }
+  .cta { display: flex; gap: 14px; justify-content: center; flex-wrap: wrap; animation: up .7s var(--ease-out) .3s both; }
+  .meta { margin-top: 18px; color: var(--dim); font: 500 .8rem var(--font-mono); animation: up .7s var(--ease-out) .38s both; }
+  .shot { margin: 70px auto 0; max-width: 1080px; border-radius: var(--r-xl); overflow: hidden; border: 1px solid var(--line-2);
+    box-shadow: 0 50px 120px -40px rgba(var(--acc-rgb),.45), 0 30px 80px -30px rgba(0,0,0,.9); animation: up .9s var(--ease-out) .45s both; }
+  .shot img { display: block; width: 100%; height: auto; }
+
+  /* sekce */
+  section { padding: 90px 24px; }
+  .inner { max-width: 1120px; margin: 0 auto; }
+  .eyebrow { display: inline-flex; align-items: center; gap: 8px; color: var(--acc-soft); font-size: .72rem; font-weight: 700; letter-spacing: .16em; text-transform: uppercase; margin-bottom: 10px; }
+  .eyebrow::before { content: ""; width: 22px; height: 2px; border-radius: 2px; background: currentColor; }
+  h2 { font: 700 clamp(2rem, 3.4vw, 3rem)/1.12 var(--font-display); letter-spacing: -.03em; margin-bottom: 12px; }
+  .sub { color: var(--muted); max-width: 560px; margin-bottom: 46px; }
+
+  /* platformy */
+  .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+  .card { position: relative; isolation: isolate; border-radius: var(--r-card); padding: 30px 26px; border: 1px solid var(--line);
+    background: linear-gradient(rgba(30,30,38,.7), rgba(18,18,24,.85)); transition: transform .35s var(--ease), border-color .35s, box-shadow .35s; }
+  .card:hover { transform: translateY(-5px); border-color: rgba(var(--acc-rgb),.3); box-shadow: 0 30px 60px -30px rgba(var(--acc-rgb),.45); }
+  .card.rec { border-color: rgba(var(--acc-rgb),.45); }
+  .card .tag { position: absolute; top: 20px; right: 20px; font-size: .66rem; font-weight: 700; letter-spacing: .1em; text-transform: uppercase;
+    padding: 4px 10px; border-radius: 999px; background: rgba(var(--acc-rgb),.15); color: var(--acc-soft); display: none; }
+  .card.rec .tag { display: block; }
+  .os { width: 54px; height: 54px; border-radius: 16px; display: grid; place-items: center; margin-bottom: 18px;
+    background: rgba(var(--acc-rgb),.1); border: 1px solid rgba(var(--acc-rgb),.22); }
+  .os svg { width: 26px; height: 26px; fill: var(--acc-soft); }
+  .card h3 { font: 700 1.4rem var(--font-display); letter-spacing: -.02em; }
+  .card .info { color: var(--dim); font: 500 .78rem var(--font-mono); margin: 4px 0 18px; }
+  .card ol { margin: 18px 0 0 18px; color: var(--muted); font-size: .9rem; }
+  .card ol li { margin-bottom: 6px; }
+  .card code { font: 500 .8rem var(--font-mono); background: rgba(255,255,255,.07); padding: 2px 6px; border-radius: 6px; color: var(--text); word-break: break-all; }
+
+  /* funkce */
+  .grid4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; }
+  .feat { padding: 26px 22px; border-radius: var(--r-card); background: rgba(255,255,255,.03); border: 1px solid var(--line); transition: border-color .3s, transform .3s var(--ease); }
+  .feat:hover { border-color: rgba(var(--acc-rgb),.25); transform: translateY(-3px); }
+  .feat svg { width: 26px; height: 26px; stroke: var(--acc-soft); fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; margin-bottom: 14px; }
+  .feat h4 { font: 700 1.08rem var(--font-display); margin-bottom: 6px; letter-spacing: -.01em; }
+  .feat p { color: var(--muted); font-size: .9rem; line-height: 1.6; }
+
+  footer { padding: 40px 24px 50px; text-align: center; color: var(--dim); font-size: .85rem; border-top: 1px solid var(--line); position: relative; }
+  footer::before { content: ""; position: absolute; top: -1px; left: 50%; transform: translateX(-50%); width: 220px; height: 1px; background: linear-gradient(90deg, transparent, var(--acc), transparent); }
+  .btn.is-soon { background: rgba(255,255,255,.05); color: var(--dim); border-color: var(--line-2); box-shadow: none; cursor: default; pointer-events: none; }
+  .btn.is-soon::after { display: none; }
+  .sum { margin-top: 14px; font: 500 .7rem var(--font-mono); color: var(--dim); word-break: break-all; }
+  .sums { margin-top: 26px; color: var(--dim); font-size: .85rem; }
+  .sums a { color: var(--muted); }
+  footer a { color: var(--muted); text-decoration: none; } footer a:hover { color: var(--acc-soft); }
+
+  @keyframes up { from { opacity: 0; transform: translateY(22px); filter: blur(6px); } to { opacity: 1; transform: none; filter: none; } }
+  @keyframes pulse { 50% { opacity: .4; } }
+  @media (max-width: 900px) { .grid3 { grid-template-columns: 1fr; } .grid4 { grid-template-columns: 1fr 1fr; } .nav a.link { display: none; } }
+  @media (max-width: 480px) { .grid4 { grid-template-columns: 1fr; } .cta .btn { width: 100%; justify-content: center; } section { padding: 60px 18px; } }
+  @media (prefers-reduced-motion: reduce) { *, ::before, ::after { animation-duration: .001ms !important; transition-duration: .001ms !important; } }
+</style>
+</head>
+<body>
+  <nav class="nav">
+    <a class="brand" href="/ferrox/"><img src="/ferrox/assets/icon.png" alt="">Ferrox</a>
+    <a class="link" href="#stahnout">Stáhnout</a>
+    <a class="link" href="#funkce">Funkce</a>
+    <a class="btn btn-primary btn-sm" href="#stahnout">Stáhnout zdarma</a>
+  </nav>
+
+  <header class="hero">
+    <div class="hero-bg"></div><div class="hero-grid"></div>
+    <div class="badge"><span class="dot"></span>Zdarma · Windows · macOS · Linux</div>
+    <h1>Vlastní engine. <em>Žádné reklamy.</em></h1>
+    <p class="lead">Ferrox je prohlížeč napsaný v Rustu s vlastním enginem Servo. Hesla drží v šifrovaném trezoru a reklamy i trackery blokuje už v základu — stejným enginem jako Brave.</p>
+    <div class="cta">
+      <a class="btn btn-primary" id="main-dl" href="#stahnout">
+        <svg viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg><span id="main-dl-text">Stáhnout</span>
+      </a>
+      <a class="btn btn-glass" href="#stahnout">Jiné systémy</a>
+    </div>
+    <div class="meta" id="main-dl-meta">&nbsp;</div>
+    <div class="shot"><img src="/ferrox/assets/nahled.png" alt="Ferrox – náhled" loading="lazy"></div>
+  </header>
+
+  <section id="stahnout">
+    <div class="inner">
+      <div class="eyebrow">Stáhnout</div>
+      <h2>Vyber svůj systém</h2>
+      <p class="sub">Stáhneš jeden soubor a spustíš ho. Nic dalšího instalovat nemusíš – engine je přímo v aplikaci.</p>
+
+      <div class="grid3">
+        <div class="card" data-os="windows">
+          <span class="tag">Tvůj systém</span>
+          <div class="os"><svg viewBox="0 0 24 24"><path d="M3 5.5 10.5 4.5v7H3zM11.5 4.3 21 3v8.5h-9.5zM3 12.5h7.5v7L3 18.5zM11.5 12.5H21V21l-9.5-1.3z"/></svg></div>
+          <h3>Windows</h3>
+          <div class="info">Windows 10 / 11 · 64-bit</div>
+          <a class="btn btn-primary btn-sm is-soon" data-file="windows" data-label="Stáhnout .exe" href="#stahnout" aria-disabled="true">Připravujeme</a>
+          <ol>
+            <li>Spusť <code>Ferrox-Setup.exe</code> (nepotřebuje práva správce).</li>
+            <li>Když Windows ukáže „Počítač byl chráněn“, klikni na <b>Další informace → Přesto spustit</b>.</li>
+            <li>Hotovo — ikona je na ploše i ve Startu.</li>
+          </ol>
+        </div>
+
+        <div class="card" data-os="mac">
+          <span class="tag">Tvůj systém</span>
+          <div class="os"><svg viewBox="0 0 24 24"><path d="M16.4 12.6c0-2.3 1.9-3.4 2-3.5-1.1-1.6-2.8-1.8-3.4-1.8-1.4-.2-2.8.8-3.5.8-.7 0-1.8-.8-3-.8-1.6 0-3 .9-3.8 2.3-1.6 2.8-.4 7 1.2 9.3.8 1.1 1.7 2.4 2.9 2.3 1.2 0 1.6-.7 3-.7s1.8.7 3 .7c1.3 0 2.1-1.1 2.8-2.3.9-1.3 1.3-2.6 1.3-2.6s-2.5-1-2.5-3.7zM14.1 5.8c.6-.8 1.1-1.9 1-3-1 0-2.1.7-2.8 1.5-.6.7-1.1 1.8-1 2.9 1.1.1 2.1-.6 2.8-1.4z"/></svg></div>
+          <h3>macOS</h3>
+          <div class="info">macOS 11+ · Apple Silicon i Intel</div>
+          <a class="btn btn-primary btn-sm is-soon" data-file="mac" data-label="Stáhnout .dmg" href="#stahnout" aria-disabled="true">Připravujeme</a>
+          <ol>
+            <li>Otevři <code>Ferrox-macOS.dmg</code> a přetáhni ikonu do <b>Aplikace</b>.</li>
+            <li>Poprvé: pravým tlačítkem na Ferrox → <b>Otevřít</b> → Otevřít.</li>
+            <li>Když to nepomůže: <b>Nastavení → Soukromí a zabezpečení → Přesto otevřít</b>.</li>
+          </ol>
+        </div>
+
+        <div class="card" data-os="linux">
+          <span class="tag">Tvůj systém</span>
+          <div class="os"><svg viewBox="0 0 24 24"><path d="M12 2c-2 0-3.3 1.7-3.3 4.2 0 1.3.3 2.2-.3 3.3-.8 1.4-2.9 3.6-2.9 6.6 0 .6.1 1.1.3 1.6-.7.4-1.8.5-1.8 1.4 0 1.1 2 1 3.3 1.7 1.2.6 2.3 1.2 3.2.7.4-.2.6-.5.7-.9h1.6c.1.4.3.7.7.9.9.5 2-.1 3.2-.7 1.3-.7 3.3-.6 3.3-1.7 0-.9-1.1-1-1.8-1.4.2-.5.3-1 .3-1.6 0-3-2.1-5.2-2.9-6.6-.6-1.1-.3-2-.3-3.3C15.3 3.7 14 2 12 2z"/></svg></div>
+          <h3>Linux</h3>
+          <div class="info">AppImage · x86_64 · Ubuntu, Mint, Fedora, Debian…</div>
+          <a class="btn btn-primary btn-sm is-soon" data-file="linux" data-label="Stáhnout .AppImage" href="#stahnout" aria-disabled="true">Připravujeme</a>
+          <ol>
+            <li>Povol spuštění: <code>chmod +x Ferrox-x86_64.AppImage</code> (nebo Vlastnosti → Spustitelný).</li>
+            <li>Spusť dvojklikem.</li>
+            <li>Záložní engine používá WebKitGTK (bývá v systému): <code>sudo apt install libwebkit2gtk-4.1-0</code></li>
+          </ol>
+        </div>
+      </div>
+      <p class="sums">Kontrolní součty SHA-256: <a href="/ferrox/downloads/SHA256SUMS.txt">SHA256SUMS.txt</a></p>
+    </div>
+  </section>
+
+  <section id="funkce" style="padding-top:20px">
+    <div class="inner">
+      <div class="eyebrow">Funkce</div>
+      <h2>Rychlý, bezpečný, soukromý</h2>
+      <p class="sub">Všechno podstatné, nic navíc.</p>
+      <div class="grid4">
+        <div class="feat"><svg viewBox="0 0 24 24"><path d="M12 2 21 7v10l-9 5-9-5V7z"/><path d="M12 22V12M21 7l-9 5-9-5"/></svg><h4>Vlastní engine Servo</h4><p>Stránky vykresluje engine napsaný v Rustu, přímo v aplikaci. Na video a velké aplikace se sám přepne na systémový engine.</p></div>
+        <div class="feat"><svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2.5"/><path d="M8 11V7.5a4 4 0 0 1 8 0V11"/></svg><h4>Trezor hesel</h4><p>Ukládá a sám vyplňuje hesla. Šifrování ChaCha20-Poly1305, volitelné hlavní heslo s Argon2id. Šifrovaná je i historie.</p></div>
+        <div class="feat"><svg viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 4.5-3.4 8.3-8 9-4.6-.7-8-4.5-8-9V6z"/><path d="M8.8 12.2l2.2 2.2 4.2-4.6"/></svg><h4>Štíty</h4><p>Blokuje reklamy a trackery (EasyList, uBlock, český seznam) a ukáže statistiky.</p></div>
+        <div class="feat"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18M8 4v5"/></svg><h4>Karty, záložky, historie</h4><p>Záložky, historie, stahování, přihlášení přes Google a klávesové zkratky jako v Chrome.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <footer>Ferrox · engine Servo (Rust) · Developed by <a href="https://dudaondrej.eu">dudaondrej.eu</a></footer>
+
+<script src="/ferrox/ferrox.js?v=2" defer></script>
+</body>
+</html>

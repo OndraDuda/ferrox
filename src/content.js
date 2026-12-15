@@ -1,6 +1,51 @@
 // Vkládá se do každé stránky (hlavní rám) ještě před jejími skripty.
 // 1) klávesové zkratky prohlížeče fungují i když je fokus ve stránce
 // 2) kosmetické filtry adblocku – sbírá třídy/id prvků a Rust vrátí CSS, které schová reklamy
+// Servo zatím neumí `background-clip: text` (přechodový text) – místo neviditelného textu
+// v barevném obdélníku ukážeme text v barvě přechodu. Běží jen v enginu Servo.
+(() => {
+  if (!window.__ferroxQ || window.__ferroxGradFix) return;
+  window.__ferroxGradFix = true;
+  const transparent = (c) => !c || c === 'transparent' || /rgba\([^)]*,\s*0\)$/.test(c);
+  const firstColor = (bg) => {
+    const m = bg.match(/rgba?\([^)]*\)|#[0-9a-f]{3,8}\b/i);
+    return m ? m[0] : '#ffffff';
+  };
+  const fix = (root) => {
+    const all = (root || document).querySelectorAll('*');
+    for (let i = 0; i < all.length && i < 4000; i++) {
+      const el = all[i];
+      if (el.dataset.ferroxGrad) continue;
+      let hasText = false;
+      for (const n of el.childNodes) if (n.nodeType === 3 && n.data.trim()) { hasText = true; break; }
+      if (!hasText) continue;
+      const cs = getComputedStyle(el);
+      if (!cs.backgroundImage || !cs.backgroundImage.includes('gradient')) continue;
+      const fill = cs.webkitTextFillColor || cs.getPropertyValue('-webkit-text-fill-color');
+      if (!transparent(cs.color) && !transparent(fill)) continue;
+      const color = firstColor(cs.backgroundImage);
+      el.dataset.ferroxGrad = '1';
+      el.style.setProperty('background-image', 'none', 'important');
+      el.style.setProperty('background-color', 'transparent', 'important');
+      el.style.setProperty('color', color, 'important');
+      el.style.setProperty('-webkit-text-fill-color', color, 'important');
+    }
+  };
+  let pending = false;
+  const schedule = () => {
+    if (pending) return;
+    pending = true;
+    setTimeout(() => { pending = false; fix(); }, 400);
+  };
+  const go = () => {
+    fix();
+    new MutationObserver(schedule).observe(document.documentElement, { childList: true, subtree: true });
+  };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', go, { once: true });
+  else go();
+  addEventListener('load', schedule);
+})();
+
 (() => {
   if (window.__ferrox) return;
   window.__ferrox = true;

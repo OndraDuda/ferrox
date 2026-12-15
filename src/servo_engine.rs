@@ -118,7 +118,7 @@ impl ServoEngine {
 
         let servo = ServoBuilder::default()
             .opts(opts)
-            .preferences(Preferences::default())
+            .preferences(web_preferences())
             .event_loop_waker(Box::new(Waker(proxy)))
             .build();
 
@@ -199,6 +199,39 @@ impl ServoEngine {
 }
 
 /// Servo používá `dpi::PhysicalSize` (stejný crate jako wry), tao má vlastní typ.
+/// Servo má spoustu běžných webových funkcí ve výchozím stavu vypnutých („experimentální“).
+/// Bez nich moderní weby vypadají rozbitě: animace při posouvání nic nezobrazí
+/// (IntersectionObserver), chybí „sklo“ (backdrop-filter), přechodový text, aspect-ratio,
+/// container queries, Web Animations (Framer Motion, GSAP)… Zapneme je.
+fn web_preferences() -> Preferences {
+    let mut p = Preferences::default();
+    // ---- CSS a layout
+    p.layout_css_aspect_ratio_enabled = true;
+    p.layout_css_backdrop_filter_enabled = true;
+    p.layout_css_columns_enabled = true;
+    p.layout_css_container_queries_enabled = true;
+    p.layout_css_ellipse_corners_enabled = true;
+    p.layout_css_font_variations_enabled = true;
+    p.layout_css_webkit_text_fill_color_enabled = true;
+    p.layout_css_writing_mode_enabled = true;
+    // ---- DOM API, které weby běžně čekají
+    p.dom_intersection_observer_enabled = true;
+    p.dom_web_animations_enabled = true;
+    p.dom_fontface_enabled = true;
+    p.dom_adoptedstylesheet_enabled = true;
+    p.dom_indexeddb_enabled = true;
+    p.dom_visual_viewport_enabled = true;
+    p.dom_composition_event_enabled = true;
+    p.dom_exec_command_enabled = true;
+    p.dom_offscreen_canvas_enabled = true;
+    p.dom_webgl2_enabled = true;
+    p.dom_permissions_enabled = true;
+    p.dom_storage_manager_api_enabled = true;
+    p.dom_cookiestore_enabled = true;
+    // (schránku, notifikace a polohu necháváme vypnuté – soukromí)
+    p
+}
+
 fn servo_size(size: PhysicalSize<u32>) -> wry::dpi::PhysicalSize<u32> {
     wry::dpi::PhysicalSize::new(size.width.max(1), size.height.max(1))
 }

@@ -145,7 +145,7 @@ pub fn download_lists() -> usize {
     let mut ok = 0;
     for (name, url) in FILTER_LISTS {
         let result = ureq::get(*url)
-            .header("User-Agent", "Ferrox/0.2 (adblock list updater)")
+            .header("User-Agent", concat!("Ferrox/", env!("CARGO_PKG_VERSION"), " (adblock list updater)"))
             .call()
             .and_then(|mut resp| resp.body_mut().with_config().limit(32 * 1024 * 1024).read_to_string());
         match result {
