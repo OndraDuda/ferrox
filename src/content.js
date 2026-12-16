@@ -335,7 +335,12 @@
     const k = e.key.toLowerCase();
     let combo = null;
     const mod = e.ctrlKey || e.metaKey;   // Ctrl na Windows/Linuxu, Cmd na Macu
-    if (mod && !e.altKey) {
+    // Ctrl+1…9 (na české klávesnici i Ctrl+ě…í) = karta podle pořadí
+    const tabn = k.length !== 1 ? 0 : '123456789'.includes(k) ? +k : 'ěščřžýáí'.indexOf(k) >= 0 ? 'ěščřžýáí'.indexOf(k) + 2 : 0;
+    if (mod && !e.altKey && e.shiftKey && e.code === 'KeyT') combo = 'reopentab';
+    else if (mod && !e.altKey && e.shiftKey && e.code === 'KeyN') combo = 'private';
+    else if (mod && !e.altKey && tabn >= 1) combo = 'tab' + tabn;
+    else if (mod && !e.altKey) {
       if (k === 't') combo = 'newtab';
       else if (k === 'w') combo = 'closetab';
       else if (k === '[') combo = 'back';

@@ -180,6 +180,7 @@ pub fn render(page: &str, data: &Data, total_blocked: u64, engine: EngineKind) -
             .replace("/*SEARCH*/\"https://www.google.com/search?q=\"", &js(&json!(data.search_url())))
             .replace("/*ENGINE*/\"servo\"", &js(&json!(engine)))
             .replace("/*TOKEN*/\"\"", &js(&json!(api_token())))
+            .replace("/*PRIVATE*/false", if crate::store::is_private() { "true" } else { "false" })
             .replacen("/*FONTS*/", FONTS_CSS, 1),
         _ => {
             let payload = page_data(page, data, total_blocked);
@@ -188,6 +189,7 @@ pub fn render(page: &str, data: &Data, total_blocked: u64, engine: EngineKind) -
                 .replace("/*DATA*/{}", &js(&payload))
                 .replace("/*ENGINE*/\"servo\"", &js(&json!(engine)))
                 .replace("/*TOKEN*/\"\"", &js(&json!(api_token())))
+                .replace("/*PRIVATE*/false", if crate::store::is_private() { "true" } else { "false" })
                 .replacen("/*FONTS*/", FONTS_CSS, 1)
         }
     }

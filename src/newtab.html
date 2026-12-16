@@ -107,6 +107,18 @@
   .date { margin-top: 10px; color: var(--muted); font-size: 15px; animation: fadeUp .7s var(--ease-out) .18s both; }
   .date::first-letter { text-transform: uppercase; }
 
+  /* anonymní okno */
+  body.private { --acc: #a78bfa; --acc-soft: #c4b5fd; --acc-deep: #7c5cff; --acc-rgb: 150, 120, 255; --bg: #0c0a12; }
+  .incog {
+    display: none; margin-top: 18px; width: 100%; padding: 16px 18px; border-radius: 16px;
+    background: rgba(124, 92, 255, .09); border: 1px solid rgba(167, 139, 250, .25);
+    color: #d9d2ee; font-size: 14px; line-height: 1.55; backdrop-filter: blur(14px);
+    animation: fadeUp .7s var(--ease-out) .3s both;
+  }
+  .incog b { color: #fff; }
+  .incog p + p { margin-top: 6px; color: var(--muted); font-size: 13px; }
+  body.private .incog { display: block; }
+
   /* hledání */
   form {
     position: relative; width: 100%; margin-top: 38px; height: 60px;
@@ -263,6 +275,11 @@
         <svg viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
     </form>
 
+    <div class="incog">
+      <p><b>Jsi v anonymním okně.</b> Historie, cookies, přihlášení a data webů se tu neukládají a po zavření okna zmizí. Ferrox tu nenabízí ukládání hesel.</p>
+      <p>Stažené soubory zůstanou ve Stažených. Anonymní okno tě neskryje před poskytovatelem internetu, školou či zaměstnavatelem ani před weby, kam se přihlásíš.</p>
+    </div>
+
     <nav class="quick">
       <a href="historie"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>Historie</a>
       <a href="stazene"><svg viewBox="0 0 24 24"><path d="M12 4v11M7 10.5l5 5 5-5M5 19.5h14"/></svg>Stažené</a>
@@ -298,6 +315,8 @@
   const SEARCH = /*SEARCH*/"https://www.google.com/search?q=";
   const ENGINE = /*ENGINE*/"servo";
   const TOKEN = /*TOKEN*/"";
+  const PRIVATE = /*PRIVATE*/false;
+  if (PRIVATE) { document.body.classList.add('private'); document.title = 'Anonymní okno'; }
   document.getElementById('engineTag').textContent = (ENGINE === 'servo' ? '· engine Servo' : '· systémový engine') + ' · Štíty aktivní';
   const JMENO = '';   // sem si můžeš napsat jméno → „Dobré odpoledne, Ondřeji“
 
@@ -323,7 +342,7 @@
     document.getElementById('date').textContent = d.toLocaleDateString('cs-CZ', { weekday: 'long', day: 'numeric', month: 'long' });
     const hr = d.getHours();
     const g = hr < 5 ? 'Dobrou noc' : hr < 10 ? 'Dobré ráno' : hr < 12 ? 'Dobré dopoledne' : hr < 18 ? 'Dobré odpoledne' : 'Dobrý večer';
-    document.getElementById('greet').textContent = JMENO ? `${g}, ${JMENO}` : g;
+    document.getElementById('greet').textContent = PRIVATE ? 'Anonymní okno' : JMENO ? `${g}, ${JMENO}` : g;
   };
   tick(); setInterval(tick, 1000 * 15);
 

@@ -111,10 +111,12 @@ impl ServoEngine {
         }
 
         let mut opts = Opts::default();
-        // cookies, localStorage a cache Serva
-        let dir = data_dir().join("servo");
-        let _ = std::fs::create_dir_all(&dir);
-        opts.config_dir = Some(dir);
+        // cookies, localStorage a cache Serva – anonymní okno bez složky = všechno jen v paměti
+        if !crate::store::is_private() {
+            let dir = data_dir().join("servo");
+            let _ = std::fs::create_dir_all(&dir);
+            opts.config_dir = Some(dir);
+        }
 
         let servo = ServoBuilder::default()
             .opts(opts)

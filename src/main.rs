@@ -187,6 +187,10 @@ struct Browser {
     pending_start: Option<String>,
     /// stažená a ověřená nová verze čekající na kliknutí na Aktualizovat: (verze, instalačka)
     update: Option<(String, PathBuf)>,
+    /// naposledy zavřené karty (adresy) pro Ctrl+Shift+T – nejnovější na konci
+    closed: Vec<String>,
+    /// kdy se naposledy otevíralo anonymní okno (ochrana proti zahlcení okny)
+    last_private: Option<Instant>,
     /// Linux: GTK kontejner, do kterého se skládají webview
     #[cfg(target_os = "linux")]
     fixed: gtk::Fixed,
@@ -331,6 +335,10 @@ impl Browser {
             // (např. heslo zkopírované z trezoru); Ctrl+C / Ctrl+V fungují i tak
             .with_hotkeys_zoom(true)
             .with_back_forward_navigation_gestures(true)
+            // anonymní okno: cookies, cache a úložiště stránek jen v paměti (Windows: InPrivate,
+            // macOS: nonPersistent). Linux: incognito by dal každé kartě zvlášť úložiště, takže
+            // tam anonymní okno používá vlastní dočasnou složku, která se při zavření smaže.
+            .with_incognito(store::is_private() && !cfg!(target_os = "linux"))
             .with_initialization_script(CONTENT_JS)
             .with_ipc_handler(move |req: Request<String>| {
                 let _ = p_ipc.send_event(UserEvent::Content(id, req.into_body()));
@@ -612,6 +620,14 @@ impl Browser {
         self.dialog_guard.remove(&id);
         self.prev_nonce.remove(&id);
         self.key_guard.remove(&id);
+        let url = self.tabs[idx].url.clone();
+        if !url.is_empty() && !is_newtab(&url) {
+            self.closed.retain(|u| u != &url);
+            self.closed.push(url);
+            if self.closed.len() > 25 {
+                self.closed.remove(0);
+            }
+        }
         self.tabs.remove(idx); // drop WebView = zavření
         self.shields.remove_tab(id);
         #[cfg(not(windows))]
@@ -636,6 +652,40 @@ impl Browser {
         let next = ((idx as i32 + dir).rem_euclid(len)) as usize;
         let id = self.tabs[next].id;
         self.switch_tab(id);
+    }
+
+    /// Ctrl+1 … Ctrl+8 = karta podle pořadí, Ctrl+9 = poslední karta.
+    fn select_tab_number(&mut self, n: usize) {
+        if self.tabs.is_empty() || n == 0 {
+            return;
+        }
+        let idx = if n >= 9 { self.tabs.len() - 1 } else { n - 1 };
+        if let Some(id) = self.tabs.get(idx).map(|t| t.id) {
+            self.switch_tab(id);
+        }
+    }
+
+    /// Ctrl+Shift+T – znovu otevře naposledy zavřenou kartu.
+    fn reopen_closed_tab(&mut self) {
+        match self.closed.pop() {
+            Some(url) => self.new_tab(&url, true),
+            None => self.toast("Žádná zavřená karta k obnovení"),
+        }
+    }
+
+    /// Nové anonymní okno = další proces Ferroxu s `--private` (vlastní okno, data jen v paměti).
+    fn open_private_window(&mut self) {
+        if self.last_private.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+            return;
+        }
+        self.last_private = Some(Instant::now());
+        match spawn_private_window() {
+            Ok(()) => {}
+            Err(e) => {
+                eprintln!("[anonymní okno] {e}");
+                self.toast("Anonymní okno se nepodařilo otevřít");
+            }
+        }
     }
 
     fn focus_url_bar(&mut self) {
@@ -715,9 +765,11 @@ impl Browser {
             "canSwitch": servo_available && !internal,
             "downloads": downloads,
             "update": self.update.as_ref().map(|(v, _)| v.clone()),
+            "private": store::is_private(),
         });
         let _ = self.ui.evaluate_script(&format!("window.rb && rb.render({state})"));
-        self.window.set_title(&format!("{} – Ferrox", tab.title));
+        let suffix = if store::is_private() { "Ferrox (anonymní okno)" } else { "Ferrox" };
+        self.window.set_title(&format!("{} – {suffix}", tab.title));
     }
 
     /// Uloží nastavení (stav štítů se drží v `Shields`, zbytek ve `store`).
@@ -918,6 +970,11 @@ impl Browser {
             "closetab" => return self.close_tab(self.active),
             "nexttab" => self.cycle_tab(1),
             "prevtab" => self.cycle_tab(-1),
+            "reopentab" => self.reopen_closed_tab(),
+            "private" => self.open_private_window(),
+            c if c.len() == 4 && c.starts_with("tab") && c.as_bytes()[3].is_ascii_digit() => {
+                self.select_tab_number((c.as_bytes()[3] - b'0') as usize)
+            }
             "focusurl" => self.focus_url_bar(),
             "uifocus" => self.content_focused = false,
             "back" => {
@@ -982,7 +1039,8 @@ impl Browser {
                 // (stránka si tak nemůže sama zapnout celou obrazovku, vypnout štíty apod.)
                 const PAGE_KEYS: &[&str] = &[
                     "newtab", "closetab", "back", "forward", "focusurl", "reload", "prevtab", "nexttab",
-                    "home", "fullscreen", "devtools",
+                    "home", "fullscreen", "devtools", "reopentab", "private", "tab1", "tab2", "tab3", "tab4",
+                    "tab5", "tab6", "tab7", "tab8", "tab9",
                 ];
                 let k = msg["k"].as_str().unwrap_or("");
                 if id != self.active || !PAGE_KEYS.contains(&k) {
@@ -1101,6 +1159,10 @@ impl Browser {
 
     /// Stránka odeslala přihlašovací formulář → nabídnout uložení hesla.
     fn offer_save_password(&mut self, tab_url: &str, msg: &Value) {
+        // anonymní okno hesla neukládá (trezor tu jde jen číst)
+        if store::is_private() {
+            return;
+        }
         let Some(origin) = passwords::origin_of(tab_url) else { return };
         if msg["origin"].as_str() != Some(origin.as_str()) {
             return;
@@ -1429,6 +1491,9 @@ impl Browser {
                 }
             }
             // ---- Nastavení → Aktualizace
+            "set_auto_update" | "check_update" | "install_update" if store::is_private() => {
+                self.toast("Aktualizace se řeší v běžném okně Ferroxu");
+            }
             "set_auto_update" => {
                 let on = msg["on"].as_bool().unwrap_or(true);
                 lock(&self.store).settings.auto_update = on;
@@ -2271,6 +2336,88 @@ fn page_title(page: &str) -> &'static str {
     }
 }
 
+/// Spustí nový proces Ferroxu jako anonymní okno.
+fn spawn_private_window() -> std::io::Result<()> {
+    // Linux AppImage: spustit znovu samotný AppImage (vnitřní soubory zmizí, až se tohle okno zavře)
+    let exe = std::env::var_os("APPIMAGE")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .map_or_else(std::env::current_exe, Ok)?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--private");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // bez okna konzole
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.spawn().map(|_| ())
+}
+
+/// Složka systémového enginu pro anonymní okno (smaže se při zavření, případně při dalším startu).
+fn private_web_dir() -> PathBuf {
+    shields::data_dir().join(format!("anonymni-{}", std::process::id()))
+}
+
+/// Zámek běžícího anonymního okna (Windows): soubor otevřený bez sdílení – dokud okno běží,
+/// jiný proces ho neotevře, takže úklid pozná, že složku nesmí mazat.
+#[cfg(windows)]
+fn hold_private_lock() -> Option<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(private_web_dir().with_extension("lock"))
+        .ok()
+}
+
+/// Uklidí složky po zavřených (nebo spadlých) anonymních oknech – Windows je při zavření okna
+/// ještě drží procesy WebView2. Složku běžícího okna nikdy nemaže.
+fn clean_private_dirs() {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(entries) = std::fs::read_dir(shields::data_dir()) else { return };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let Some(pid) = name.strip_prefix("anonymni-").and_then(|p| p.parse::<u32>().ok()) else { continue };
+            if pid != std::process::id() && !Path::new(&format!("/proc/{pid}")).exists() {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let Ok(entries) = std::fs::read_dir(shields::data_dir()) else { return };
+        for e in entries.flatten() {
+            let path = e.path();
+            if !path.is_dir() || !e.file_name().to_string_lossy().starts_with("anonymni-") || path == private_web_dir() {
+                continue;
+            }
+            let lock = path.with_extension("lock");
+            // zámek jde otevřít (nebo chybí) → okno už neběží
+            let alive = lock.exists() && std::fs::OpenOptions::new().write(true).open(&lock).is_err();
+            if !alive && std::fs::remove_dir_all(&path).is_ok() {
+                let _ = std::fs::remove_file(&lock);
+            }
+        }
+    }
+}
+
+const TAB_CMDS: [&str; 9] = ["tab1", "tab2", "tab3", "tab4", "tab5", "tab6", "tab7", "tab8", "tab9"];
+
+/// Ctrl+číslo → pořadí karty. Česká klávesnice má na číslech „+ěščřžýáí“ – ty se berou taky
+/// (kromě „+“, to zůstává přiblížení), takže stačí Ctrl+ě, Ctrl+š… bez Shiftu.
+fn tab_number_key(ch: &str) -> Option<usize> {
+    let mut it = ch.chars();
+    let (Some(c), None) = (it.next(), it.next()) else { return None };
+    match c {
+        '1'..='9' => Some(c as usize - '0' as usize),
+        _ => "ěščřžýáí".chars().position(|x| x == c).map(|i| i + 2),
+    }
+}
+
 /// Klávesové zkratky prohlížeče, když je fokus ve stránce v Servu.
 fn shortcut(ev: &tao::event::KeyEvent, mods: ModifiersState) -> Option<&'static str> {
     use tao::keyboard::Key;
@@ -2280,6 +2427,19 @@ fn shortcut(ev: &tao::event::KeyEvent, mods: ModifiersState) -> Option<&'static 
         Key::Character(c) => c.to_lowercase(),
         _ => String::new(),
     };
+    let shift = mods.shift_key();
+    if ctrl && !alt {
+        use tao::keyboard::KeyCode as C;
+        if shift && ev.physical_key == C::KeyT {
+            return Some("reopentab");
+        }
+        if shift && ev.physical_key == C::KeyN {
+            return Some("private");
+        }
+        if let Some(n) = tab_number_key(&ch) {
+            return Some(TAB_CMDS[n - 1]);
+        }
+    }
     Some(match (&ev.logical_key, ctrl, alt) {
         (_, true, false) if ch == "t" => "newtab",
         (_, true, false) if ch == "w" => "closetab",
@@ -2657,12 +2817,22 @@ fn main() -> wry::Result<()> {
     }
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
+    // anonymní okno: `ferrox --private` (Ctrl+Shift+N)
+    let private = std::env::args().skip(1).any(|a| a == "--private" || a == "--incognito");
+    if private {
+        store::set_private();
+    }
+    // (proměnná žije do konce běhu – `event_loop.run` se nevrací)
+    #[cfg(windows)]
+    let _private_lock = if private { hold_private_lock() } else { None };
+    clean_private_dirs();
+
     let data = store::load();
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
     let builder = WindowBuilder::new()
-        .with_title("Ferrox")
+        .with_title(if private { "Ferrox (anonymní okno)" } else { "Ferrox" })
         .with_theme(Some(Theme::Dark))
         .with_inner_size(LogicalSize::new(1280.0, 820.0))
         .with_min_inner_size(LogicalSize::new(480.0, 320.0))
@@ -2695,9 +2865,12 @@ fn main() -> wry::Result<()> {
 
     // --- automatické aktualizace: kontrola chvíli po startu a pak každých 6 hodin
     // (jde vypnout v Nastavení → Aktualizace; ruční kontrola funguje vždy)
-    updater::record_running_version();
-    updater::set_auto(lock(&store).settings.auto_update);
-    {
+    // (anonymní okno aktualizace neřeší – stará se o ně běžné okno)
+    if !private {
+        updater::record_running_version();
+    }
+    updater::set_auto(lock(&store).settings.auto_update && !private);
+    if !private {
         let p = proxy.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(8));
@@ -2712,7 +2885,7 @@ fn main() -> wry::Result<()> {
         });
     }
 
-    if shields::lists_need_update() {
+    if !private && shields::lists_need_update() {
         let p = proxy.clone();
         std::thread::spawn(move || {
             if shields::download_lists() > 0 {
@@ -2724,7 +2897,8 @@ fn main() -> wry::Result<()> {
     // --- horní lišta
     let scale = window.scale_factor();
     let size = window.inner_size().to_logical::<f64>(scale);
-    let mut web_context = WebContext::new(Some(shields::data_dir().join("WebView2")));
+    let web_dir = if private { private_web_dir() } else { shields::data_dir().join("WebView2") };
+    let mut web_context = WebContext::new(Some(web_dir));
     let p_ui = proxy.clone();
     let p_ui_nav = proxy.clone();
     let ui = WebViewBuilder::new_with_web_context(&mut web_context)
@@ -2861,6 +3035,8 @@ fn main() -> wry::Result<()> {
         blocker,
         pending_start: None,
         update: None,
+        closed: Vec::new(),
+        last_private: None,
         #[cfg(target_os = "linux")]
         fixed,
         #[cfg(target_os = "macos")]
@@ -3003,6 +3179,11 @@ fn main() -> wry::Result<()> {
         }
         if !keep {
             browser.save_settings();
+            if store::is_private() {
+                // zavřít stránky (uvolní složku) a smazat data anonymního okna
+                browser.tabs.clear();
+                let _ = std::fs::remove_dir_all(private_web_dir());
+            }
             *control_flow = ControlFlow::Exit;
             return;
         }
@@ -3030,6 +3211,17 @@ mod tests {
         assert_eq!(resolve_input("čeština", G), "https://www.google.com/search?q=%C4%8De%C5%A1tina");
         assert_eq!(resolve_input("ferrox://historie", G), "ferrox://historie");
         assert_eq!(resolve_input("hledej", "https://search.seznam.cz/?q="), "https://search.seznam.cz/?q=hledej");
+    }
+
+    #[test]
+    fn cisla_karet() {
+        assert_eq!(tab_number_key("1"), Some(1));
+        assert_eq!(tab_number_key("9"), Some(9));
+        assert_eq!(tab_number_key("ě"), Some(2));
+        assert_eq!(tab_number_key("í"), Some(9));
+        assert_eq!(tab_number_key("+"), None);
+        assert_eq!(tab_number_key("0"), None);
+        assert_eq!(tab_number_key("ab"), None);
     }
 
     #[test]

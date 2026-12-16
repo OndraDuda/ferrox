@@ -130,6 +130,9 @@
       <a href="nastaveni" data-p="nastaveni">Nastavení</a>
     </nav>
   </header>
+  <div id="privnote" style="display:none;margin:0 0 16px;padding:12px 16px;border-radius:14px;background:rgba(124,92,255,.1);border:1px solid rgba(167,139,250,.28);color:#d9d2ee;font-size:13.5px;line-height:1.5">
+    <b style="color:#fff">Anonymní okno</b> · změny nastavení, záložek a hesel se tady neuloží. Uprav je v běžném okně Ferroxu.
+  </div>
   <main id="app"></main>
 </div>
 
@@ -153,6 +156,8 @@
   const DATA = /*DATA*/{};
   const ENGINE = /*ENGINE*/"servo";
   const TOKEN = /*TOKEN*/"";
+  const PRIVATE = /*PRIVATE*/false;
+  if (PRIVATE) document.getElementById('privnote').style.display = 'block';
 
   const $app = document.getElementById('app');
   // odpověď Ferroxu na „zobrazit heslo“ (volá ji Rust jen do této interní stránky)

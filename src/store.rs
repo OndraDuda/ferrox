@@ -8,7 +8,10 @@ use std::{
     collections::HashMap,
     fs,
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -141,6 +144,18 @@ pub struct Data {
 
 pub type Store = Arc<Mutex<Data>>;
 
+/// Anonymní okno (`--private`): nic z profilu se neukládá na disk – historie se nezapisuje,
+/// nastavení, záložky, stažené a hesla zůstanou jen v paměti a po zavření okna zmizí.
+static PRIVATE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_private() {
+    PRIVATE.store(true, Ordering::Relaxed);
+}
+
+pub fn is_private() -> bool {
+    PRIVATE.load(Ordering::Relaxed)
+}
+
 pub fn lock(store: &Store) -> MutexGuard<'_, Data> {
     store.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -183,6 +198,9 @@ fn read_json<T: for<'de> Deserialize<'de> + Default>(path: PathBuf) -> T {
 
 /// Uloží soubor profilu zašifrovaný (ChaCha20-Poly1305, klíč v trezoru systému).
 fn write_json<T: Serialize>(path: PathBuf, value: &T) {
+    if is_private() {
+        return;
+    }
     let Ok(json) = serde_json::to_vec(value) else { return };
     let json = zeroize::Zeroizing::new(json);
     let Some(data) = crate::crypto::seal(&json) else { return };
@@ -231,6 +249,9 @@ impl Data {
 
     /// Přidá stránku do historie (stejnou adresu za sebou neopakuje, jen aktualizuje).
     pub fn add_history(&mut self, url: &str, title: &str) {
+        if is_private() {
+            return;
+        }
         if let Some(last) = self.history.last_mut() {
             if last.url == url {
                 if !title.is_empty() {

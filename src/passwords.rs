@@ -212,6 +212,10 @@ impl Vault {
 
     /// `master_kek` = už odvozený klíč (aby se Argon2 nepočítal dvakrát)
     fn save_with_kek(&mut self, kek: Option<Zeroizing<[u8; 32]>>) -> bool {
+        // anonymní okno trezor jen čte (zápis by přepsal změny z běžného okna)
+        if crate::store::is_private() {
+            return false;
+        }
         let Some(data_key) = &self.data_key else { return false };
         let Ok(plain) = serde_json::to_vec(&self.logins) else { return false };
         let plain = Zeroizing::new(plain);
