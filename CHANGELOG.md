@@ -3,6 +3,19 @@
 Nejnovější verze je nahoře. Text pod nadpisem verze se ukáže v Nastavení → Aktualizace
 a jako popis vydání na GitHubu (OndraDuda/ferrox-releases).
 
+## 0.4.1
+- Animace v Servu v plné obnovovací frekvenci monitoru (např. 144 Hz místo 60)
+- Servo: dekorativní nekonečné animace na pozadí se zastaví (pohyblivá pozadí, aurora) – stránky se nesekají, úvodní animace a animace při najetí zůstávají (např. qrstv.eu)
+- Weby s velkými animacemi kreslenými do canvasu (částice, 3D pozadí) se otevřou v systémovém enginu – v Servu by se sekaly (např. jessimka.com)
+- Tmavý režim webů i v enginu Servo (Nastavení → Vzhled webů: tmavý / světlý)
+- Stránka, která v Servu nefunguje (chyby JavaScriptu, prázdná stránka), se sama přepne do systémového enginu
+- Weby s moderním CSS, které Servo zatím neumí (barvy z Tailwindu 4, :has(), @container…), se otevřou rovnou v systémovém enginu – žádný rozházený design
+- Karty na pozadí v systémovém enginu uvolní část paměti
+- Servo se webům představuje jako Firefox (má z něj JavaScript i CSS) – méně webů ukazuje „nepodporovaný prohlížeč“
+- Servo: doplněné chybějící funkce prohlížeče (ResizeObserver, requestIdleCallback, kopírování do schránky, checkVisibility) – funkční menu a tlačítka na víc webech
+- Video, které Servo neumí přehrát, se otevře v systémovém enginu
+- Matematické vzorce (MathML) a rychlejší načítání moderních webů (přednačítání JS modulů)
+
 ## 0.3.5
 - Nastavení → Aktualizace: verze, ruční kontrola, automatické aktualizace (zapnout / vypnout)
 - Historie aktualizací – kdy se nainstalovala která verze
