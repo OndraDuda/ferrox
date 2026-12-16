@@ -3,6 +3,14 @@
 Nejnovější verze je nahoře. Text pod nadpisem verze se ukáže v Nastavení → Aktualizace
 a jako popis vydání na GitHubu (OndraDuda/ferrox-releases).
 
+## 0.4.2
+- Lepší blokování reklam: přidané roční seznamy uBlock Origin (2024–2026) – výrazně víc zachycených reklam
+- Ochrana před podvodnými a škodlivými weby (falešné výhry, malware, phishing) a před těžbou kryptoměn ve stránce
+- Pokročilá pravidla uBlock Origin (:has-text, :upward, :style, :remove…) – schová i sponzorované příspěvky a reklamy bez vlastní třídy
+- Opravné seznamy „unbreak“ a „quick fixes“ – méně webů rozbitých blokováním
+- Nová volba ve Štítech: skrývat lišty se souhlasem s cookies
+- macOS: aktualizace funguje i když Ferrox běží přímo z DMG – nová verze se nainstaluje do Aplikací
+
 ## 0.4.1
 - Animace v Servu v plné obnovovací frekvenci monitoru (např. 144 Hz místo 60)
 - Servo: dekorativní nekonečné animace na pozadí se zastaví (pohyblivá pozadí, aurora) – stránky se nesekají, úvodní animace a animace při najetí zůstávají (např. qrstv.eu)
