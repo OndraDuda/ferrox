@@ -206,12 +206,16 @@ jobs:
           VERSION=$(grep -m1 '^version' Cargo.toml | cut -d '"' -f2)
           TAG="v$VERSION"
           FILES="dist/Ferrox-Setup.exe dist/Ferrox-macOS.dmg dist/Ferrox-x86_64.AppImage dist/SHA256SUMS.txt"
+          # popis vydání = odrážky této verze z CHANGELOG.md (Ferrox je ukáže v nabídce aktualizace)
+          awk -v v="## $VERSION" '$0 == v { on = 1; next } /^## / { on = 0 } on && /^- / { print }' CHANGELOG.md > notes.md
+          [ -s notes.md ] || echo "- Ferrox $VERSION" > notes.md
+          cat notes.md
           if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
             # stejná verze znovu → jen přepsat soubory (aktualizaci dostane jen ten, kdo má starší verzi)
             gh release upload "$TAG" $FILES -R "$REPO" --clobber
+            gh release edit "$TAG" -R "$REPO" --notes-file notes.md
           else
             # „Latest“ určí GitHub sám podle nejvyšší verze (starší build nepřebije novější)
-            gh release create "$TAG" $FILES -R "$REPO" --title "Ferrox $VERSION" \
-              --notes "Ferrox $VERSION – Windows (Ferrox-Setup.exe), macOS (Ferrox-macOS.dmg), Linux (Ferrox-x86_64.AppImage). Nainstalovaný Ferrox si tuhle verzi stáhne sám."
+            gh release create "$TAG" $FILES -R "$REPO" --title "Ferrox $VERSION" --notes-file notes.md
           fi
           echo "Vydáno: https://github.com/$REPO/releases/tag/$TAG"
