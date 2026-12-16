@@ -421,6 +421,15 @@
     };
     drawDis();
     $app.append(el('div', { class: 'card' }, el('h2', {}, 'Weby s vypnutými štíty'), dis));
+    const cookieSw = el('button', { class: 'switch' + (DATA.cookieBanners ? ' on' : '') });
+    cookieSw.onclick = () => { cookieSw.classList.toggle('on'); api('set_cookie_banners', { on: cookieSw.classList.contains('on') }); };
+    $app.append(el('div', { class: 'card' }, el('h2', {}, 'Další ochrana'),
+      el('div', { class: 'opt' },
+        el('div', { class: 'main' }, el('div', {}, 'Skrývat lišty se souhlasem s cookies'),
+          el('div', { class: 'muted small' }, 'Podle seznamu uBlock Origin. Většina webů pak funguje bez klikání na „Souhlasím“; výjimečně se může stát, že web bez souhlasu něco nezobrazí – pak to tady vypni.')),
+        cookieSw),
+      el('div', { class: 'muted small', style: 'margin-top:8px' }, 'Vždy zapnuto: reklamy, sledovací skripty, podvodné a škodlivé weby, těžba kryptoměn ve stránce a pokročilá pravidla uBlock Origin (např. sponzorované příspěvky).')));
+
     $app.append(el('div', { class: 'card' }, el('h2', {}, 'Filtrační seznamy'),
       el('div', { class: 'muted small' }, (DATA.lists || []).join(' · ')),
       el('div', { class: 'dim small', style: 'margin-top:8px' }, 'Seznamy se samy aktualizují každé 4 dny.'),

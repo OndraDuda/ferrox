@@ -1029,9 +1029,13 @@ impl Browser {
             "cosmetic" => {
                 let url = msg["url"].as_str().unwrap_or("");
                 // Some(..) = štíty jsou na tomto webu zapnuté
-                if let Some(css) = self.shields.cosmetic_css_for_url(id, url) {
+                if let Some((css, procedural)) = self.shields.cosmetic_css_for_url(id, url) {
                     let arg = serde_json::to_string(&css).unwrap_or_default();
                     self.eval_in_tab(id, &format!("window.__rbEnable && __rbEnable({arg})"));
+                    if !procedural.is_empty() {
+                        let arg = serde_json::to_string(&procedural).unwrap_or_default();
+                        self.eval_in_tab(id, &format!("window.__rbProcedural && __rbProcedural({arg})"));
+                    }
                 }
             }
             "classes" => {
@@ -1389,6 +1393,16 @@ impl Browser {
             "set_auto_compat" => {
                 lock(&self.store).settings.auto_compat = msg["on"].as_bool().unwrap_or(true);
                 self.save_settings();
+            }
+            "set_cookie_banners" => {
+                let on = msg["on"].as_bool().unwrap_or(false);
+                lock(&self.store).settings.cookie_banners = on;
+                self.save_settings();
+                shields::set_cookie_banners(on);
+                *self.shields.engine.borrow_mut() = Some(shields::rebuild_engine());
+                #[cfg(not(windows))]
+                spawn_content_rules(self.proxy.clone());
+                self.toast(if on { "Lišty se souhlasem s cookies se budou skrývat (po obnovení stránky)" } else { "Lišty s cookies se už skrývat nebudou" });
             }
             "set_web_theme" => {
                 let theme = if s("theme") == "light" { "light" } else { "dark" };
@@ -2675,6 +2689,7 @@ fn main() -> wry::Result<()> {
     let disabled: HashSet<String> = data.settings.shields_disabled.iter().cloned().collect();
     let shields = Rc::new(Shields::new(disabled, total_blocked.clone()));
     *shields.domains.borrow_mut() = data.settings.blocked_domains.clone();
+    shields::set_cookie_banners(data.settings.cookie_banners);
     *shields.engine.borrow_mut() = Some(shields::load_engine());
     let store: Store = Arc::new(Mutex::new(data));
 

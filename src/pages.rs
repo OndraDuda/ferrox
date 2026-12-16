@@ -214,6 +214,7 @@ fn page_data(page: &str, data: &Data, total_blocked: u64) -> serde_json::Value {
                 "top": top,
                 "disabled": s.shields_disabled,
                 "lists": crate::shields::FILTER_LISTS.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+                "cookieBanners": s.cookie_banners,
             })
         }
         "hesla" => {

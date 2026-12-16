@@ -376,6 +376,103 @@
     styleEl.textContent += css;
   };
 
+  // Pokročilá (procedurální) pravidla uBlock Origin: :has-text(), :upward(), :matches-css(),
+  // :style(), :remove()… – Rust pošle JSON z adblock-rust, tady se provedou a při změnách
+  // stránky (nekonečné scrollování, načítané příspěvky) se zopakují.
+  const toMatcher = (arg) => {
+    const m = /^\/(.+)\/([dgimsuy]*)$/.exec(arg || '');
+    if (m) { try { const re = new RegExp(m[1], m[2]); return (t) => re.test(t); } catch (_) { return () => false; } }
+    return (t) => t.includes(arg);
+  };
+  const attrMatcher = (arg) => {
+    const i = arg.indexOf('=');
+    const unq = (v) => v.trim().replace(/^"(.*)"$/, '$1');
+    const name = toMatcher(unq(i < 0 ? arg : arg.slice(0, i)));
+    const value = i < 0 ? null : toMatcher(unq(arg.slice(i + 1)));
+    return (el) => [...el.attributes].some((a) => name(a.name) && (!value || value(a.value)));
+  };
+  const cssMatcher = (arg, pseudo) => {
+    const i = arg.indexOf(':');
+    if (i < 0) return () => false;
+    const prop = arg.slice(0, i).trim();
+    const value = toMatcher(arg.slice(i + 1).trim());
+    return (el) => value(getComputedStyle(el, pseudo).getPropertyValue(prop));
+  };
+  const step = (nodes, op, first) => {
+    const out = new Set();
+    const add = (n) => { if (n && n.nodeType === 1) out.add(n); };
+    switch (op.type) {
+      case 'css-selector':
+        if (first) document.querySelectorAll(op.arg).forEach(add);
+        else for (const n of nodes) n.querySelectorAll(':scope ' + op.arg).forEach(add);
+        break;
+      case 'has-text': { const t = toMatcher(op.arg); for (const n of nodes) if (t(n.textContent || '')) add(n); break; }
+      case 'min-text-length': { const len = parseInt(op.arg, 10) || 0; for (const n of nodes) if ((n.textContent || '').length >= len) add(n); break; }
+      case 'matches-attr': { const t = attrMatcher(op.arg); for (const n of nodes) if (t(n)) add(n); break; }
+      case 'matches-css': { const t = cssMatcher(op.arg); for (const n of nodes) if (t(n)) add(n); break; }
+      case 'matches-css-before': { const t = cssMatcher(op.arg, '::before'); for (const n of nodes) if (t(n)) add(n); break; }
+      case 'matches-css-after': { const t = cssMatcher(op.arg, '::after'); for (const n of nodes) if (t(n)) add(n); break; }
+      case 'matches-path': { if (toMatcher(op.arg)(location.pathname + location.search)) nodes.forEach(add); break; }
+      case 'upward': {
+        const k = Number(op.arg);
+        for (const n of nodes) {
+          if (Number.isInteger(k) && k > 0) { let p = n; for (let i = 0; i < k && p; i++) p = p.parentElement; add(p); }
+          else add(n.parentElement && n.parentElement.closest(op.arg));
+        }
+        break;
+      }
+      case 'xpath':
+        for (const n of nodes) {
+          const r = document.evaluate(op.arg, n, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+          for (let i = 0; i < r.snapshotLength; i++) add(r.snapshotItem(i));
+        }
+        break;
+      default: return [];
+    }
+    return [...out];
+  };
+  const applyStyle = (el, decls) => {
+    for (const d of String(decls).split(';')) {
+      const i = d.indexOf(':');
+      if (i < 0) continue;
+      const imp = /!\s*important\s*$/i.test(d);
+      el.style.setProperty(d.slice(0, i).trim(), d.slice(i + 1).replace(/!\s*important\s*$/i, '').trim(), imp ? 'important' : '');
+    }
+  };
+  const runRule = (rule) => {
+    let nodes = [document.documentElement];
+    (rule.selector || []).forEach((op, i) => { if (nodes.length || i === 0) nodes = step(nodes, op, i === 0); });
+    const a = rule.action;
+    for (const el of nodes) {
+      if (el === document.documentElement || el === document.body) {
+        if (a && a.type === 'style') applyStyle(el, a.arg);   // :style() na body/html (např. odblokování scrollu)
+        continue;
+      }
+      if (!a) el.style.setProperty('display', 'none', 'important');
+      else if (a.type === 'remove') el.remove();
+      else if (a.type === 'style') applyStyle(el, a.arg);
+      else if (a.type === 'remove-attr') el.removeAttribute(a.arg);
+      else if (a.type === 'remove-class') el.classList.remove(a.arg);
+    }
+  };
+  let procRules = [];
+  let procTimer = null;
+  const runAll = () => {
+    procTimer = null;
+    for (const r of procRules) { try { runRule(r); } catch (_) {} }
+  };
+  window.__rbProcedural = (list) => {
+    for (const j of list || []) { try { procRules.push(JSON.parse(j)); } catch (_) {} }
+    if (!procRules.length) return;
+    const go = () => {
+      runAll();
+      new MutationObserver(() => { if (!procTimer) procTimer = setTimeout(runAll, 300); })
+        .observe(document.documentElement, { childList: true, subtree: true });
+    };
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', go, { once: true });
+    else go();
+  };
+
   // Rust zavolá __rbEnable(css), jen když jsou štíty pro tento web zapnuté.
   let ytTimer = null;
   window.__rbEnable = (css) => {

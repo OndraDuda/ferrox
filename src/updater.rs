@@ -375,52 +375,138 @@ fn install_impl(path: &Path) -> Result<(), String> {
 #[cfg(target_os = "macos")]
 fn install_impl(path: &Path) -> Result<(), String> {
     // …/Ferrox.app/Contents/MacOS/ferrox → …/Ferrox.app
-    let bundle = std::env::current_exe()
+    let running = std::env::current_exe()
         .ok()
         .and_then(|e| e.ancestors().nth(3).map(Path::to_path_buf))
         .filter(|b| b.extension().is_some_and(|x| x == "app"));
-    let Some(bundle) = bundle else {
-        // neběží z .app → aspoň otevřít DMG
-        let _ = Command::new("open").arg(path).spawn();
-        return Err("Otevřel jsem DMG s novou verzí – přetáhni Ferrox do Aplikací".into());
-    };
+    // Kam instalovat: na místo běžící aplikace, jen když se tam dá zapisovat
+    // (ne z otevřeného DMG ani z kopie, kterou Gatekeeper přesunul jinam);
+    // jinak do /Applications, případně do ~/Applications.
+    let mut targets: Vec<PathBuf> = Vec::new();
+    if let Some(b) = running.filter(|b| {
+        let s = b.to_string_lossy();
+        !s.starts_with("/Volumes/")
+            && !s.contains("/AppTranslocation/")
+            && b.parent().is_some_and(writable_dir)
+    }) {
+        targets.push(b);
+    }
+    targets.push(PathBuf::from("/Applications/Ferrox.app"));
+    if let Some(home) = std::env::var_os("HOME") {
+        targets.push(PathBuf::from(home).join("Applications/Ferrox.app"));
+    }
+    targets.dedup();
+
     let mnt = update_dir().join("mnt");
+    let _ = Command::new("hdiutil")
+        .arg("detach")
+        .arg(&mnt)
+        .arg("-force")
+        .arg("-quiet")
+        .status();
     let _ = std::fs::create_dir_all(&mnt);
-    let attached = Command::new("hdiutil")
-        .args(["attach", "-nobrowse", "-readonly", "-mountpoint"])
+    let attach = Command::new("hdiutil")
+        .args([
+            "attach",
+            "-nobrowse",
+            "-readonly",
+            "-noverify",
+            "-mountpoint",
+        ])
         .arg(&mnt)
         .arg(path)
-        .status()
-        .is_ok_and(|s| s.success());
+        .output();
+    let attached = attach.as_ref().is_ok_and(|o| o.status.success());
     if !attached {
+        let why = attach
+            .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
+            .unwrap_or_else(|e| e.to_string());
         let _ = Command::new("open").arg(path).spawn();
-        return Err("DMG se nepodařilo připojit – otevřel jsem ho, přetáhni Ferrox do Aplikací".into());
+        return Err(format!(
+            "DMG se nepodařilo připojit ({why}) – otevřel jsem ho, přetáhni Ferrox do Aplikací"
+        ));
     }
-    let new_app = bundle.with_extension("app.new");
-    let old_app = bundle.with_extension("app.old");
-    let _ = std::fs::remove_dir_all(&new_app);
-    let _ = std::fs::remove_dir_all(&old_app);
-    let copied = Command::new("ditto")
-        .arg(mnt.join("Ferrox.app"))
-        .arg(&new_app)
-        .status()
-        .is_ok_and(|s| s.success());
-    let _ = Command::new("hdiutil").arg("detach").arg(&mnt).arg("-quiet").status();
-    if !copied {
-        let _ = std::fs::remove_dir_all(&new_app);
-        return Err("Novou verzi se nepodařilo zkopírovat z DMG".into());
+    let src = mnt.join("Ferrox.app");
+    let mut installed = None;
+    let mut last_err = String::new();
+    for target in targets {
+        if let Some(dir) = target.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        match replace_bundle(&src, &target) {
+            Ok(()) => {
+                installed = Some(target);
+                break;
+            }
+            Err(e) => last_err = e,
+        }
     }
-    std::fs::rename(&bundle, &old_app).map_err(|e| format!("Nepodařilo se nahradit Ferrox.app: {e}"))?;
-    if let Err(e) = std::fs::rename(&new_app, &bundle) {
-        let _ = std::fs::rename(&old_app, &bundle);
-        return Err(format!("Nepodařilo se nahradit Ferrox.app: {e}"));
-    }
-    let _ = std::fs::remove_dir_all(&old_app);
+    let _ = Command::new("hdiutil")
+        .arg("detach")
+        .arg(&mnt)
+        .arg("-quiet")
+        .status();
+    let Some(app) = installed else {
+        let _ = Command::new("open").arg(path).spawn();
+        return Err(format!(
+            "Aktualizaci se nepodařilo nainstalovat ({last_err}) – otevřel jsem DMG, přetáhni Ferrox do složky Aplikace"
+        ));
+    };
+    // ať macOS novou verzi neblokuje jako „staženou z internetu“
+    let _ = Command::new("xattr")
+        .args(["-dr", "com.apple.quarantine"])
+        .arg(&app)
+        .status();
     Command::new("sh")
-        .args(["-c", "sleep 1; open -n \"$0\"", &bundle.to_string_lossy()])
+        .args(["-c", "sleep 1; open -n \"$0\"", &app.to_string_lossy()])
         .spawn()
         .map(|_| ())
         .map_err(|e| format!("Novou verzi se nepodařilo spustit: {e}"))
+}
+
+/// Zkopíruje `src` (.app z DMG) vedle `target` a atomicky ho prohodí.
+#[cfg(target_os = "macos")]
+fn replace_bundle(src: &Path, target: &Path) -> Result<(), String> {
+    let new_app = target.with_extension("app.new");
+    let old_app = target.with_extension("app.old");
+    let _ = std::fs::remove_dir_all(&new_app);
+    let _ = std::fs::remove_dir_all(&old_app);
+    let out = Command::new("ditto")
+        .arg(src)
+        .arg(&new_app)
+        .output()
+        .map_err(|e| format!("ditto: {e}"))?;
+    if !out.status.success() {
+        let _ = std::fs::remove_dir_all(&new_app);
+        return Err(format!(
+            "{}: {}",
+            target.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    if target.exists() {
+        if let Err(e) = std::fs::rename(target, &old_app) {
+            let _ = std::fs::remove_dir_all(&new_app);
+            return Err(format!("{}: {e}", target.display()));
+        }
+        if let Err(e) = std::fs::rename(&new_app, target) {
+            let _ = std::fs::rename(&old_app, target);
+            let _ = std::fs::remove_dir_all(&new_app);
+            return Err(format!("{}: {e}", target.display()));
+        }
+        let _ = std::fs::remove_dir_all(&old_app);
+    } else {
+        std::fs::rename(&new_app, target).map_err(|e| format!("{}: {e}", target.display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn writable_dir(dir: &Path) -> bool {
+    let probe = dir.join(".ferrox-zapis-test");
+    let ok = std::fs::File::create(&probe).is_ok();
+    let _ = std::fs::remove_file(&probe);
+    ok
 }
 
 #[cfg(test)]

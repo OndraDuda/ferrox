@@ -1,6 +1,7 @@
 //! Štíty (adblock) – stejný blokovací engine jako v Brave (crate `adblock` = adblock-rust).
 //!
-//! * stahuje a cachuje filtrační seznamy (EasyList, EasyPrivacy, uBlock, CZ/SK list, Peter Lowe)
+//! * stahuje a cachuje filtrační seznamy (EasyList, EasyPrivacy, uBlock Origin vč. ročních
+//!   seznamů, ochrany před malwarem a „unbreak“ oprav, CZ/SK list, Peter Lowe, volitelně cookie lišty)
 //! * blokuje síťové požadavky (reklamy, trackery) – v Servu přes `servo_engine.rs`,
 //!   ve WebView2 přes `win_block.rs`, ve WebKitu přes `cb_block.rs`
 //! * kosmetické filtry (schovává prázdná místa po reklamách) – přes `content.js`
@@ -34,15 +35,41 @@ pub const FILTER_LISTS: &[(&str, &str)] = &[
         "ublock-privacy",
         "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/privacy.txt",
     ),
+    // uBlock Origin rozděluje nová pravidla do ročních souborů – bez nich chybí velká část reklam
+    ("ublock-2024", "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters-2024.txt"),
+    ("ublock-2025", "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters-2025.txt"),
+    ("ublock-2026", "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters-2026.txt"),
+    // podvodné a škodlivé weby (falešné výhry, malware, phishing)
+    ("ublock-badware", "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/badware.txt"),
+    // těžba kryptoměn ve stránce (zbytečně vytěžuje procesor)
+    ("ublock-resource-abuse", "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/resource-abuse.txt"),
+    // rychlé opravy a výjimky, které opravují weby rozbité blokováním
+    ("ublock-quick-fixes", "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/quick-fixes.txt"),
+    ("ublock-unbreak", "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/unbreak.txt"),
     (
         "easylist-czech-slovak",
         "https://raw.githubusercontent.com/tomasko126/easylistczechandslovak/master/filters.txt",
     ),
+    // volitelné (Štíty → Skrývat cookie lišty): souhlasy s cookies
+    (COOKIE_LIST, "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/annoyances-cookies.txt"),
     (
         "peter-lowe",
         "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus&showintro=0&mimetype=plaintext",
     ),
 ];
+
+/// Seznam lišt se souhlasem s cookies – použije se jen, když je to zapnuté.
+pub const COOKIE_LIST: &str = "ublock-cookies";
+static COOKIE_BANNERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Zapne / vypne skrývání lišt se souhlasem s cookies (po změně je potřeba `rebuild_engine`).
+pub fn set_cookie_banners(on: bool) {
+    COOKIE_BANNERS.store(on, Ordering::Relaxed);
+}
+
+fn list_enabled(name: &str) -> bool {
+    name != COOKIE_LIST || COOKIE_BANNERS.load(Ordering::Relaxed)
+}
 
 /// Seznamy se znovu stahují, když jsou starší než 4 dny.
 const MAX_AGE: Duration = Duration::from_secs(4 * 24 * 3600);
@@ -122,6 +149,7 @@ fn lists_dir() -> PathBuf {
 pub fn load_cached_lists() -> Vec<String> {
     FILTER_LISTS
         .iter()
+        .filter(|(name, _)| list_enabled(name))
         .filter_map(|(name, _)| fs::read_to_string(lists_dir().join(format!("{name}.txt"))).ok())
         .collect()
 }
@@ -173,7 +201,7 @@ pub fn build_engine(lists: &[String]) -> Engine {
 /// Zkompilovaný adblock engine na disku – načte se za pár milisekund místo parsování
 /// statisíců pravidel (to trvá i sekundu a zdržovalo start).
 fn engine_cache() -> PathBuf {
-    data_dir().join("stity-engine.dat")
+    data_dir().join(if COOKIE_BANNERS.load(Ordering::Relaxed) { "stity-engine-cookies.dat" } else { "stity-engine.dat" })
 }
 
 /// Je uložený engine novější než seznamy i než samotný Ferrox (vestavěná pravidla, verze crate)?
@@ -305,8 +333,10 @@ impl Shields {
         }
     }
 
-    /// CSS pro skrytí reklamních prvků specifických pro danou stránku.
-    pub fn cosmetic_css_for_url(&self, tab_id: u32, url: &str) -> Option<String> {
+    /// CSS pro skrytí reklamních prvků specifických pro danou stránku + pokročilá pravidla
+    /// (procedurální filtry uBlock Origin: `:has-text()`, `:upward()`, `:style()`, `:remove()`…),
+    /// která provede `content.js` (JSON z adblock-rust).
+    pub fn cosmetic_css_for_url(&self, tab_id: u32, url: &str) -> Option<(String, Vec<String>)> {
         if !url.starts_with("http") || !self.is_enabled_for_tab(tab_id) {
             return None;
         }
@@ -316,7 +346,8 @@ impl Shields {
         self.cosmetic_exceptions
             .borrow_mut()
             .insert(tab_id, (res.generichide, res.exceptions));
-        Some(selectors_to_css(res.hide_selectors.iter()))
+        let procedural: Vec<String> = res.procedural_actions.into_iter().take(500).collect();
+        Some((selectors_to_css(res.hide_selectors.iter()), procedural))
     }
 
     /// CSS pro obecná pravidla podle tříd/id, které se na stránce objevily.
@@ -412,7 +443,7 @@ mod tests {
     #[test]
     fn kosmeticke_filtry() {
         let s = shields();
-        let css = s.cosmetic_css_for_url(1, "https://example.com/clanek").unwrap();
+        let (css, _) = s.cosmetic_css_for_url(1, "https://example.com/clanek").unwrap();
         assert!(css.contains(".banner-reklama{display:none!important}"), "{css}");
         let css = s
             .cosmetic_css_for_classes(1, &["ad-slot".into(), "obsah".into()], &[])

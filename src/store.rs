@@ -92,6 +92,9 @@ pub struct Settings {
     /// Automaticky kontrolovat a stahovat aktualizace Ferroxu.
     #[serde(default = "yes")]
     pub auto_update: bool,
+    /// Štíty: skrývat lišty se souhlasem s cookies (seznam uBlock Origin „cookie notices“).
+    #[serde(default)]
+    pub cookie_banners: bool,
     /// Vzhled webů (`prefers-color-scheme`): "dark" nebo "light".
     #[serde(default = "default_web_theme")]
     pub web_theme: String,
@@ -119,6 +122,7 @@ impl Default for Settings {
             pw_never: Vec::new(),
             auto_update: true,
             web_theme: default_web_theme(),
+            cookie_banners: false,
         }
     }
 }
