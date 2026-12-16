@@ -3,6 +3,11 @@
 Nejnovější verze je nahoře. Text pod nadpisem verze se ukáže v Nastavení → Aktualizace
 a jako popis vydání na GitHubu (OndraDuda/ferrox-releases).
 
+## 0.5.0
+- Anonymní okna (Ctrl+Shift+N nebo tlačítko s brýlemi v liště): historie, cookies, přihlášení a data webů se neukládají a po zavření okna zmizí; fialová lišta a odznak „Anonymní“
+- Ctrl+Shift+T znovu otevře naposledy zavřenou kartu
+- Ctrl+1 až Ctrl+9 přepíná karty podle pořadí (na české klávesnici i Ctrl+ě, š, č…; Ctrl+9 = poslední karta)
+
 ## 0.4.2
 - Lepší blokování reklam: přidané roční seznamy uBlock Origin (2024–2026) – výrazně víc zachycených reklam
 - Ochrana před podvodnými a škodlivými weby (falešné výhry, malware, phishing) a před těžbou kryptoměn ve stránce
