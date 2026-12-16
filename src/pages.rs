@@ -62,6 +62,8 @@ pub const COMPAT_SITES: &[&str] = &[
     "max.com", "primevideo.com", "voyo.nova.cz", "ivysilani.cz", "ceskatelevize.cz", "stream.cz",
     "iprima.cz", "chatgpt.com", "accounts.google.com", "login.microsoftonline.com", "login.live.com",
     "appleid.apple.com", "claude.ai", "x.com", "twitter.com",
+    // vyhledávače – Servo jejich výsledky zatím vykresluje rozházeně (překrývající se sloupce)
+    "google.com", "google.cz", "bing.com", "duckduckgo.com", "search.seznam.cz",
 ];
 
 /// Která interní stránka je na této adrese (bere všechny podoby adres).
