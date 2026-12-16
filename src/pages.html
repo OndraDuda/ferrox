@@ -459,6 +459,12 @@
     if (!DATA.servoAvailable) engineCard.append(el('div', { class: 'small', style: 'color:var(--bad);margin-top:8px' }, 'Servo se na tomto počítači nepodařilo spustit (chybí OpenGL) – vše jede přes systémový engine.'));
     $app.append(engineCard);
 
+    $app.append(el('div', { class: 'card' }, el('h2', {}, 'Vzhled webů'),
+      el('div', { class: 'opt' },
+        el('div', { class: 'main' }, el('div', {}, 'Tmavý režim webů'),
+          el('div', { class: 'muted small' }, 'Weby, které tmavý režim podporují, se zobrazí tmavě i v enginu Servo.')),
+        seg([['dark', 'Tmavý'], ['light', 'Světlý']], DATA.webTheme || 'dark', (v) => api('set_web_theme', { theme: v })))));
+
     $app.append(el('div', { class: 'card' }, el('h2', {}, 'Vyhledávání'),
       el('div', { class: 'opt' }, el('div', { class: 'main' }, 'Vyhledávač v adresním řádku'),
         seg([['google', 'Google'], ['seznam', 'Seznam'], ['duckduckgo', 'DuckDuckGo'], ['bing', 'Bing']], DATA.search, (v) => api('set_search', { search: v })))));

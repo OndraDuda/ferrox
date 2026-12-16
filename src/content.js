@@ -93,6 +93,218 @@
   addEventListener('load', () => schedule(true));
 })();
 
+// Servo: doplní funkce prohlížeče, které Servo zatím nemá a weby je volají bez kontroly
+// (jinak spadnou celé skripty stránky → nefunkční menu, tlačítka, prázdná stránka).
+// Doplní se jen to, co opravdu chybí – v jiném enginu se nic nemění.
+(() => {
+  if (!window.__ferroxQ || window.__ferroxPoly) return;
+  window.__ferroxPoly = true;
+  const def = (obj, name, value) => {
+    if (obj && !(name in obj)) {
+      try { Object.defineProperty(obj, name, { value, writable: true, configurable: true }); } catch (_) {}
+    }
+  };
+  // requestIdleCallback – hlavně React, Next.js, analytika
+  def(window, 'requestIdleCallback', function (cb, opts) {
+    const start = Date.now();
+    return setTimeout(() => cb({ didTimeout: false, timeRemaining: () => Math.max(0, 50 - (Date.now() - start)) }),
+      Math.min((opts && opts.timeout) || 1, 1));
+  });
+  def(window, 'cancelIdleCallback', function (id) { clearTimeout(id); });
+  // navigator.clipboard (ve Servu vypnuté) – tlačítka „Kopírovat“ na webech
+  if (navigator && !navigator.clipboard) {
+    const copy = (text) => new Promise((resolve, reject) => {
+      const ta = document.createElement('textarea');
+      ta.value = String(text);
+      ta.setAttribute('readonly', '');
+      ta.style.cssText = 'position:fixed;top:-1000px;opacity:0';
+      (document.body || document.documentElement).appendChild(ta);
+      ta.select();
+      let ok = false;
+      try { ok = document.execCommand('copy'); } catch (_) {}
+      ta.remove();
+      ok ? resolve() : reject(new DOMException('Kopírování se nepovedlo', 'NotAllowedError'));
+    });
+    def(navigator, 'clipboard', {
+      writeText: copy,
+      write: () => Promise.reject(new DOMException('Nepodporováno', 'NotAllowedError')),
+      readText: () => Promise.reject(new DOMException('Čtení schránky stránkám nepovolujeme', 'NotAllowedError')),
+      read: () => Promise.reject(new DOMException('Čtení schránky stránkám nepovolujeme', 'NotAllowedError')),
+    });
+  }
+  // Element.checkVisibility()
+  if (window.Element) def(Element.prototype, 'checkVisibility', function () {
+    if (!this.isConnected) return false;
+    const cs = getComputedStyle(this);
+    return cs.display !== 'none' && cs.visibility !== 'hidden' && this.getClientRects().length > 0;
+  });
+  // ResizeObserver – UI knihovny (menu, posuvníky, grafy) bez něj nefungují
+  if (!window.ResizeObserver) {
+    window.ResizeObserver = class {
+      constructor(cb) { this.cb = cb; this.els = new Map(); this.t = null; }
+      observe(el) {
+        if (this.els.has(el)) return;
+        this.els.set(el, '');
+        if (!this.t) this.t = setInterval(() => this.check(), 250);
+        this.check();
+      }
+      unobserve(el) { this.els.delete(el); if (!this.els.size) this.disconnect(); }
+      disconnect() { clearInterval(this.t); this.t = null; this.els.clear(); }
+      check() {
+        const changed = [];
+        for (const [el, last] of this.els) {
+          const r = el.getBoundingClientRect();
+          const key = r.width + 'x' + r.height;
+          if (key !== last) {
+            this.els.set(el, key);
+            const size = [{ inlineSize: r.width, blockSize: r.height }];
+            changed.push({ target: el, contentRect: r, borderBoxSize: size, contentBoxSize: size, devicePixelContentBoxSize: size });
+          }
+        }
+        if (changed.length) { try { this.cb(changed, this); } catch (e) { setTimeout(() => { throw e; }); } }
+      }
+    };
+  }
+})();
+
+// Servo: dekorativní nekonečné animace (pohyblivá pozadí, „aurora“, světelné pruhy) se zastaví
+// ve svém aktuálním vzhledu. Servo počítá CSS animace v hlavním vlákně – každý snímek znamená
+// nový výpočet stylů a rozložení celé stránky, takže stálé animace na pozadí způsobují sekání
+// i při posouvání. Krátké animace (načítací kolečka, blikání) a animace při najetí zůstávají.
+(() => {
+  if (!window.__ferroxQ || window.__ferroxCalm) return;
+  window.__ferroxCalm = true;
+  const secs = (v) => v.trim().endsWith('ms') ? parseFloat(v) / 1000 : parseFloat(v);
+  const calmTree = (root, budget) => {
+    const all = root.getElementsByTagName('*');
+    for (let i = -1; i < all.length && budget > 0; i++, budget--) {
+      const el = i < 0 ? root : all[i];
+      if (el.dataset && el.dataset.ferroxCalm) continue;
+      const cs = getComputedStyle(el);
+      if (!cs.animationName || cs.animationName === 'none' || !cs.animationIterationCount.includes('infinite')) continue;
+      const longest = Math.max(...cs.animationDuration.split(',').map(secs).filter((n) => !isNaN(n)), 0);
+      const r = el.getBoundingClientRect();
+      if (longest >= 3 || r.width * r.height > 60000) {
+        el.dataset.ferroxCalm = '1';
+        el.style.setProperty('animation-play-state', 'paused', 'important');
+      }
+    }
+    return budget;
+  };
+  let added = [];
+  let timer = null;
+  const run = () => {
+    timer = null;
+    const list = added;
+    added = [];
+    let budget = 3000;
+    for (const el of list) if (el.isConnected && budget > 0) budget = calmTree(el, budget);
+  };
+  const start = () => {
+    if (!document.body) return;
+    calmTree(document.body, 4000);
+    new MutationObserver((ms) => {
+      for (const m of ms) for (const n of m.addedNodes) if (n.nodeType === 1 && added.length < 200) added.push(n);
+      if (added.length && !timer) timer = setTimeout(run, 500);
+    }).observe(document.body, { childList: true, subtree: true });
+  };
+  // až po úvodních animacích (najetí prvků při načtení doběhne normálně)
+  addEventListener('load', () => setTimeout(start, 1500));
+})();
+
+// Servo: pozná stránku, která v něm nefunguje (chybí jí funkce prohlížeče, zůstala prázdná),
+// a řekne Ferroxu, ať ji otevře v systémovém enginu. Jen hlavní rám, jen v Servu.
+(() => {
+  if (!window.__ferroxQ || window.__ferroxBroken || window.top !== window || !/^https?:/.test(location.protocol)) return;
+  window.__ferroxBroken = true;
+  const start = Date.now();
+  let errors = 0;
+  let reported = false;
+  const report = (reason) => {
+    if (reported) return;
+    reported = true;
+    try { window.ipc.postMessage(JSON.stringify({ t: 'servo_broken', reason: String(reason).slice(0, 200) })); } catch (_) {}
+  };
+  // počítadlo snímků requestAnimationFrame (animace kreslené JavaScriptem, hlavně do <canvas>)
+  let rafCalls = 0;
+  const nativeRaf = window.requestAnimationFrame;
+  if (nativeRaf) {
+    window.requestAnimationFrame = function (cb) { rafCalls++; return nativeRaf.call(window, cb); };
+  }
+  // typické chyby, když stránka volá něco, co Servo zatím neumí
+  const MISSING = /is not a function|is not defined|is not a constructor|not supported|not implemented|NotSupportedError/i;
+  const onError = (msg) => {
+    if (reported || Date.now() - start > 20000 || !msg) return;
+    if (MISSING.test(msg) && ++errors >= 3) report('chyby JavaScriptu: ' + msg);
+  };
+  addEventListener('error', (e) => { if (e && e.message) onError(e.message); }, true);
+  addEventListener('unhandledrejection', (e) => {
+    const r = e && e.reason;
+    onError(r && (r.message || String(r)));
+  });
+  // design postavený na CSS, které Servo zatím neumí (barvy z Tailwindu 4, :has(), @container…)
+  // → stránka by byla rozházená nebo bez barev. Co Servo umí, se zjistí přímo v něm (CSS.supports),
+  // takže až to novější Servo bude umět, přestane se přepínat samo.
+  const CSS_FEATURES = [
+    ['barvy oklch()/oklab()', 'color: oklch(50% 0.1 200)', /\bokl(?:ch|ab)\(/g],
+    ['barvy lch()/lab()', 'color: lch(50% 30 200)', /(?:^|[^k-])\b(?:lch|lab)\(/g],
+    ['color-mix()', 'color: color-mix(in srgb, red, blue)', /\bcolor-mix\(/g],
+    ['selektor :has()', 'selector(:has(a))', /:has\(/g],
+    ['@container', 'container-type: inline-size', /@container\b/g],
+    ['subgrid', 'grid-template-columns: subgrid', /\bsubgrid\b/g],
+    ['relativní barvy', 'color: rgb(from red r g b)', /\b(?:rgb|hsl|oklch)\(\s*from\b/g],
+  ];
+  const supports = (t) => {
+    try { return t.startsWith('selector(') ? CSS.supports(t) : CSS.supports(t.slice(0, t.indexOf(':')), t.slice(t.indexOf(':') + 1).trim()); }
+    catch (_) { return true; }   // nevíme → raději nepřepínat
+  };
+  const missing = CSS_FEATURES.filter(([, test]) => !supports(test));
+  const checkCss = async () => {
+    if (!missing.length || reported || !document.head) return;
+    let css = '';
+    for (const st of document.querySelectorAll('style')) css += st.textContent;
+    const links = [...document.querySelectorAll('link[rel~="stylesheet"][href]')].slice(0, 12);
+    for (const l of links) {
+      if (css.length > 3e6) break;
+      try { css += await (await fetch(l.href, { cache: 'force-cache', credentials: 'omit' })).text(); } catch (_) {}
+    }
+    for (const [name, , re] of missing) {
+      const hits = (css.match(re) || []).length;
+      if (hits >= 8) { report('nepodporované CSS: ' + name + ' (' + hits + '×)'); return; }
+    }
+  };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => setTimeout(checkCss, 300), { once: true });
+  else setTimeout(checkCss, 300);
+
+  // stránka plná skriptů, ale po načtení prázdná (aplikace se v Servu nerozběhla)
+  addEventListener('load', () => setTimeout(() => {
+    const b = document.body;
+    if (!b || reported) return;
+    // velké animace kreslené do <canvas> (částice, 3D, pozadí) – kreslení na canvas je v Servu
+    // zatím pomalé → web by se sekal; v systémovém enginu poběží plynule
+    const vw = innerWidth * innerHeight;
+    const canvasArea = [...b.querySelectorAll('canvas')].reduce((s, c) => {
+      const r = c.getBoundingClientRect();
+      return s + Math.max(0, Math.min(r.right, innerWidth) - Math.max(r.left, 0)) * Math.max(0, Math.min(r.bottom, innerHeight) - Math.max(r.top, 0));
+    }, 0);
+    if (canvasArea > vw * 0.15) {
+      const before = rafCalls;
+      setTimeout(() => { if (rafCalls - before >= 40) report('animace na canvasu (v Servu pomalé)'); }, 2000);
+    }
+    // video, které Servo neumí přehrát (chybí kodeky) → systémový engine
+    const v = b.querySelector('video');
+    if (v && v.getBoundingClientRect().width > 200) {
+      const t = document.createElement('video');
+      const can = (type) => { try { return t.canPlayType(type) !== ''; } catch (_) { return false; } };
+      if (!can('video/mp4; codecs="avc1.42E01E"') && !can('video/webm; codecs="vp9"')) { report('video se v Servu nepřehraje'); return; }
+      if (v.error) { report('chyba videa'); return; }
+    }
+    const text = (b.innerText || '').trim().length;
+    const media = b.querySelector('img, video, canvas, svg, iframe, picture, embed, object');
+    if (text < 30 && !media && document.scripts.length >= 3) report('prázdná stránka');
+  }, 4000));
+})();
+
 (() => {
   if (window.__ferrox) return;
   window.__ferrox = true;

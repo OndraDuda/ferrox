@@ -154,8 +154,15 @@ impl ServoEngine {
             .user_content_manager(self.ucm.clone())
             .delegate(self.delegate(tab))
             .build();
+        webview.notify_theme_change(self.theme());
         webview.hide();
         webview
+    }
+
+    /// Tmavý / světlý vzhled webů (CSS `prefers-color-scheme`) podle Nastavení – bez toho
+    /// Servo hlásí stránkám vždy světlý režim, i když systémový engine má tmavý.
+    pub fn theme(&self) -> servo::Theme {
+        if lock(&self.store).settings.web_theme == "light" { servo::Theme::Light } else { servo::Theme::Dark }
     }
 
     /// Nové okno, které otevřela stránka (`target=_blank`, `window.open`).
@@ -167,6 +174,7 @@ impl ServoEngine {
             .user_content_manager(self.ucm.clone())
             .delegate(self.delegate(tab))
             .build();
+        webview.notify_theme_change(self.theme());
         webview.hide();
         webview
     }
@@ -238,7 +246,30 @@ fn web_preferences() -> Preferences {
     p.dom_gamepad_enabled = false;
     // historie Zpět/Vpřed drží celé stránky v paměti – 10 kroků stačí (výchozí 20)
     p.session_history_max_length = 10;
+
+    // ---- kompatibilita s weby
+    // Servo má JavaScript (SpiderMonkey) i CSS (Stylo) z Firefoxu → představí se jako Firefox.
+    // Se slovem „Servo“ v identifikaci posílají některé weby zjednodušenou / „nepodporovaný
+    // prohlížeč“ verzi.
+    p.user_agent = firefox_user_agent();
+    // matematické vzorce (Wikipedie apod.)
+    p.mathml_core_enabled = true;
+    // rychlejší načítání moderních webů – závislé JS moduly se stahují dopředu
+    p.dom_allow_preloading_module_descendants = true;
     p
+}
+
+/// Identifikace prohlížeče jako u Firefoxu (stejná verze, jakou hlásí Servo).
+fn firefox_user_agent() -> String {
+    let rv = "153.0";
+    let platform = if cfg!(windows) {
+        "Windows NT 10.0; Win64; x64"
+    } else if cfg!(target_os = "macos") {
+        "Macintosh; Intel Mac OS X 10.15"
+    } else {
+        "X11; Linux x86_64"
+    };
+    format!("Mozilla/5.0 ({platform}; rv:{rv}) Gecko/20100101 Firefox/{rv}")
 }
 
 fn servo_size(size: PhysicalSize<u32>) -> wry::dpi::PhysicalSize<u32> {

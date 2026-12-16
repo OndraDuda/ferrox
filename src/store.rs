@@ -92,6 +92,13 @@ pub struct Settings {
     /// Automaticky kontrolovat a stahovat aktualizace Ferroxu.
     #[serde(default = "yes")]
     pub auto_update: bool,
+    /// Vzhled webů (`prefers-color-scheme`): "dark" nebo "light".
+    #[serde(default = "default_web_theme")]
+    pub web_theme: String,
+}
+
+fn default_web_theme() -> String {
+    "dark".into()
 }
 
 fn yes() -> bool {
@@ -111,6 +118,7 @@ impl Default for Settings {
             auto_compat: true,
             pw_never: Vec::new(),
             auto_update: true,
+            web_theme: default_web_theme(),
         }
     }
 }

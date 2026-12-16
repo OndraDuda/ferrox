@@ -159,6 +159,10 @@ struct Browser {
     /// okno je aktivní (v popředí) / minimalizované – na pozadí šetříme procesor
     focused: bool,
     minimized: bool,
+    /// jak často tikat animace v Servu – podle obnovovací frekvence monitoru (60 / 120 / 144 Hz…)
+    frame_interval: Duration,
+    /// monitor, pro který je `frame_interval` spočítaný (při přesunu okna se nepočítá znovu zbytečně)
+    frame_monitor: Option<String>,
     /// heslo čekající na potvrzení uložení: (id dotazu, původ, jméno, heslo)
     pw_pending: Option<(u64, String, String, String)>,
     /// tajné číslo pro každou kartu – dostane ho jen hlavní rám stránky; `login_save` bez něj
@@ -422,6 +426,12 @@ impl Browser {
             }
         };
 
+        // tmavý / světlý vzhled webů podle Nastavení (stejně jako v Servu)
+        #[cfg(windows)]
+        {
+            use wry::WebViewExtWindows;
+            let _ = webview.set_theme(self.system_theme());
+        }
         #[cfg(windows)]
         if let Err(e) = win_block::install(&webview, self.shields.clone(), id) {
             eprintln!("[štíty] nepodařilo se zapnout blokování: {e}");
@@ -518,6 +528,12 @@ impl Browser {
             match &tab.view {
                 View::System(wv) => {
                     let _ = wv.set_visible(visible);
+                    // karty na pozadí: WebView2 uvolní část paměti (cache, nepotřebné bloky)
+                    #[cfg(windows)]
+                    {
+                        use wry::{MemoryUsageLevel, WebViewExtWindows};
+                        let _ = wv.set_memory_usage_level(if visible { MemoryUsageLevel::Normal } else { MemoryUsageLevel::Low });
+                    }
                 }
                 View::Servo(wv) => {
                     if visible {
@@ -984,6 +1000,32 @@ impl Browser {
                 }
                 return self.command(k);
             }
+            // stránka v Servu nefunguje (chybí jí funkce prohlížeče / zůstala prázdná) → systémový engine
+            "servo_broken" => {
+                let Some(tab) = self.tab(id) else { return true };
+                if tab.kind() != EngineKind::Servo || is_internal(&tab.url) {
+                    return true;
+                }
+                let url = tab.url.clone();
+                let host = host_of(&url);
+                if host.is_empty() {
+                    return true;
+                }
+                {
+                    let mut d = lock(&self.store);
+                    // uživatel engine pro tenhle web vybral sám → nepřepisovat
+                    if !d.settings.auto_compat || d.settings.site_engine.contains_key(&host) {
+                        return true;
+                    }
+                    d.settings.site_engine.insert(host.clone(), EngineKind::System);
+                }
+                self.save_settings();
+                eprintln!("[servo] {host}: {} → systémový engine", msg["reason"].as_str().unwrap_or(""));
+                self.switch_engine(id, &url, EngineKind::System);
+                if id == self.active {
+                    self.toast(&format!("{host} v Servu nefungoval – otevřel jsem ho v systémovém enginu"));
+                }
+            }
             "cosmetic" => {
                 let url = msg["url"].as_str().unwrap_or("");
                 // Some(..) = štíty jsou na tomto webu zapnuté
@@ -1132,6 +1174,12 @@ impl Browser {
             let msg = json!({ "origin": origin, "username": username, "password": password });
             self.offer_save_password(&url, &msg);
         }
+    }
+
+    /// Vzhled webů pro systémový engine (WebView2) podle Nastavení.
+    #[cfg(windows)]
+    fn system_theme(&self) -> wry::Theme {
+        if lock(&self.store).settings.web_theme == "light" { wry::Theme::Light } else { wry::Theme::Dark }
     }
 
     /// Pošle liště data pro našeptávání (weby, stránky a dřívější hledání z historie a záložek).
@@ -1341,6 +1389,30 @@ impl Browser {
             "set_auto_compat" => {
                 lock(&self.store).settings.auto_compat = msg["on"].as_bool().unwrap_or(true);
                 self.save_settings();
+            }
+            "set_web_theme" => {
+                let theme = if s("theme") == "light" { "light" } else { "dark" };
+                lock(&self.store).settings.web_theme = theme.into();
+                self.save_settings();
+                // hned i otevřeným kartám v Servu
+                if let Some(servo) = &self.servo {
+                    let t = servo.theme();
+                    for tab in &self.tabs {
+                        if let View::Servo(wv) = &tab.view {
+                            wv.notify_theme_change(t);
+                        }
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    use wry::WebViewExtWindows;
+                    let t = self.system_theme();
+                    for tab in &self.tabs {
+                        if let View::System(wv) = &tab.view {
+                            let _ = wv.set_theme(t);
+                        }
+                    }
+                }
             }
             // ---- Nastavení → Aktualizace
             "set_auto_update" => {
@@ -1771,6 +1843,26 @@ impl Browser {
         }
     }
 
+    /// Obnovovací frekvence monitoru, na kterém je okno (nejvyšší pro jeho rozlišení), 60–240 Hz.
+    /// Linux ji nehlásí → 60 Hz.
+    fn update_frame_interval(&mut self) {
+        let monitor = self.window.current_monitor();
+        let name = monitor.as_ref().and_then(|m| m.name());
+        if name.is_some() && name == self.frame_monitor {
+            return;
+        }
+        self.frame_monitor = name;
+        let hz = monitor
+            .and_then(|m| {
+                let size = m.size();
+                m.video_modes().filter(|v| v.size() == size).map(|v| v.refresh_rate()).max()
+            })
+            .filter(|hz| *hz >= 30)
+            .unwrap_or(60)
+            .clamp(60, 240);
+        self.frame_interval = Duration::from_micros(1_000_000 / u64::from(hz));
+    }
+
     /// Má aktivní karta v Servu animaci (CSS animace, přechod, `requestAnimationFrame`)?
     /// Servo pak potřebuje pravidelně „tikat“ – jinak se animace posune jen při pohybu myší
     /// nebo dotazu na zprávy (sekání, prvky zaseknuté napůl rozmazané / průhledné).
@@ -1782,8 +1874,8 @@ impl Browser {
         let any = self.tabs.iter().any(|t| matches!(t.view, View::Servo(_)));
         let poll = any.then(|| self.last_poll + self.poll_interval());
         if self.servo_animating() {
-            // ~60 snímků za sekundu, dokud animace běží
-            let frame = Instant::now() + Duration::from_millis(16);
+            // snímek za snímkem podle monitoru (144 Hz monitor = 144 snímků za sekundu), dokud animace běží
+            let frame = Instant::now() + self.frame_interval;
             return Some(poll.map_or(frame, |p| p.min(frame)));
         }
         poll
@@ -2745,6 +2837,8 @@ fn main() -> wry::Result<()> {
         idle_polls: 0,
         focused: true,
         minimized: false,
+        frame_interval: Duration::from_millis(16),
+        frame_monitor: None,
         pw_pending: None,
         vault_used: Instant::now(),
         vault_nag: None,
@@ -2757,6 +2851,8 @@ fn main() -> wry::Result<()> {
         #[cfg(target_os = "macos")]
         _menu: mac_menu(),
     };
+
+    browser.update_frame_interval();
 
     // URL z příkazové řádky (např. `ferrox.exe https://seznam.cz`), jinak Nová karta
     // (když je Ferrox výchozí prohlížeč, systém sem pošle odkaz nebo cestu k .html souboru)
@@ -2790,10 +2886,14 @@ fn main() -> wry::Result<()> {
                     browser.focused = f;
                     browser.wake_polling();
                 }
+                // přesun na jiný monitor (jiná obnovovací frekvence)
+                WindowEvent::Moved(_) => browser.update_frame_interval(),
                 WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                     // Windows hlásí minimalizaci jako velikost 0×0
                     let inner = browser.window.inner_size();
                     browser.minimized = inner.width == 0 || inner.height == 0;
+                    // okno mohlo přejít na jiný monitor (např. 60 Hz → 144 Hz)
+                    browser.update_frame_interval();
                     let scale = browser.scale();
                     if let Some(servo) = &mut browser.servo {
                         if (servo.scale as f64 - scale).abs() > f64::EPSILON {
