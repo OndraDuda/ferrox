@@ -1342,6 +1342,25 @@ impl Browser {
                 lock(&self.store).settings.auto_compat = msg["on"].as_bool().unwrap_or(true);
                 self.save_settings();
             }
+            // ---- Nastavení → Aktualizace
+            "set_auto_update" => {
+                let on = msg["on"].as_bool().unwrap_or(true);
+                lock(&self.store).settings.auto_update = on;
+                updater::set_auto(on);
+                self.save_settings();
+            }
+            "check_update" => {
+                let p = self.proxy.clone();
+                std::thread::spawn(move || {
+                    if let Some((version, path)) = updater::check_and_download() {
+                        let _ = p.send_event(UserEvent::UpdateReady(version, path));
+                    }
+                });
+            }
+            "install_update" => {
+                // stejně jako tlačítko Aktualizovat v liště (to umí zavřít Ferrox)
+                let _ = self.proxy.send_event(UserEvent::Ui(r#"{"cmd":"update"}"#.into()));
+            }
             "set_search" => {
                 lock(&self.store).settings.search = s("search");
                 self.save_settings();
@@ -2568,13 +2587,18 @@ fn main() -> wry::Result<()> {
     let store: Store = Arc::new(Mutex::new(data));
 
     // --- automatické aktualizace: kontrola chvíli po startu a pak každých 6 hodin
+    // (jde vypnout v Nastavení → Aktualizace; ruční kontrola funguje vždy)
+    updater::record_running_version();
+    updater::set_auto(lock(&store).settings.auto_update);
     {
         let p = proxy.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(8));
             loop {
-                if let Some((version, path)) = updater::check_and_download() {
-                    let _ = p.send_event(UserEvent::UpdateReady(version, path));
+                if updater::auto_enabled() {
+                    if let Some((version, path)) = updater::check_and_download() {
+                        let _ = p.send_event(UserEvent::UpdateReady(version, path));
+                    }
                 }
                 std::thread::sleep(updater::CHECK_EVERY);
             }

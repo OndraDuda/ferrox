@@ -14,8 +14,13 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::Command,
+    sync::{
+        LazyLock, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -101,23 +106,100 @@ fn update_dir() -> PathBuf {
     crate::shields::data_dir().join("update")
 }
 
+// ---------------------------------------------------------------- stav (pro Nastavení)
+
+/// Stav aktualizací – ukazuje ho Nastavení → Aktualizace.
+#[derive(Clone, Default, Serialize)]
+pub struct Status {
+    /// "idle" | "checking" | "downloading" | "ready" | "latest" | "error"
+    pub state: &'static str,
+    /// nejnovější vydaná verze (když ji známe)
+    pub latest: Option<String>,
+    /// popis vydání („co je nového“)
+    pub notes: String,
+    /// kdy proběhla poslední kontrola (unix čas)
+    pub checked: Option<u64>,
+    /// stažená část instalačky v procentech
+    pub progress: u8,
+    pub error: String,
+}
+
+static STATUS: LazyLock<Mutex<Status>> = LazyLock::new(|| Mutex::new(Status { state: "idle", ..Default::default() }));
+/// běží kontrola? (automatická a ruční se nesmí potkat)
+static RUNNING: AtomicBool = AtomicBool::new(false);
+/// automatické kontroly zapnuté (Nastavení → Aktualizace)
+static AUTO: AtomicBool = AtomicBool::new(true);
+
+pub fn status() -> Status {
+    STATUS.lock().map(|s| s.clone()).unwrap_or_default()
+}
+
+fn set_status(f: impl FnOnce(&mut Status)) {
+    if let Ok(mut s) = STATUS.lock() {
+        f(&mut s);
+    }
+}
+
+pub fn set_auto(on: bool) {
+    AUTO.store(on, Ordering::Relaxed);
+}
+
+pub fn auto_enabled() -> bool {
+    AUTO.load(Ordering::Relaxed)
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
 /// Zeptá se na poslední vydání; když je novější, stáhne a ověří instalačku.
-/// Vrací `(verze, cesta k instalačce)`, nebo `None` (žádná novější verze / chyba).
+/// Vrací `(verze, cesta k instalačce)`, nebo `None` (žádná novější verze / chyba / už se kontroluje).
 pub fn check_and_download() -> Option<(String, PathBuf)> {
+    if RUNNING.swap(true, Ordering::SeqCst) {
+        return None;
+    }
+    set_status(|s| {
+        s.state = "checking";
+        s.error.clear();
+        s.progress = 0;
+    });
+    let result = check_inner();
+    set_status(|s| {
+        s.checked = Some(now());
+        match &result {
+            Ok(Some(_)) => s.state = "ready",
+            Ok(None) => s.state = "latest",
+            Err(e) => {
+                eprintln!("[aktualizace] {e}");
+                s.state = "error";
+                s.error = e.clone();
+            }
+        }
+    });
+    RUNNING.store(false, Ordering::SeqCst);
+    result.ok().flatten()
+}
+
+fn check_inner() -> Result<Option<(String, PathBuf)>, String> {
     let current = env!("CARGO_PKG_VERSION");
-    let mut resp = get(LATEST)?;
-    let body = resp.body_mut().read_to_string().ok()?;
-    let release: Value = serde_json::from_str(&body).ok()?;
-    let tag = release["tag_name"].as_str()?.to_string();
+    let mut resp = get(LATEST).ok_or("Nepodařilo se spojit s GitHubem – jsi připojený k internetu?")?;
+    let body = resp.body_mut().read_to_string().map_err(|e| format!("Chyba při čtení odpovědi: {e}"))?;
+    let release: Value = serde_json::from_str(&body).map_err(|_| "GitHub vrátil neplatnou odpověď".to_string())?;
+    let tag = release["tag_name"].as_str().ok_or("Na GitHubu zatím není žádné vydání")?.to_string();
+    let version = tag.trim_start_matches(['v', 'V']).to_string();
+    let notes = release["body"].as_str().unwrap_or("").trim().to_string();
+    set_status(|s| {
+        s.latest = Some(version.clone());
+        s.notes = notes;
+    });
     let dir = update_dir();
     if !is_newer(&tag, current) {
         // aktualizace proběhla (nebo žádná není) → uklidit staré stažené instalačky
         let _ = std::fs::remove_dir_all(&dir);
-        return None;
+        return Ok(None);
     }
-    let version = tag.trim_start_matches(['v', 'V']).to_string();
     let name = asset_name();
-    let assets = release["assets"].as_array()?;
+    let assets = release["assets"].as_array().ok_or("Vydání nemá žádné soubory")?;
     let url_of = |n: &str| {
         assets
             .iter()
@@ -127,62 +209,127 @@ pub fn check_and_download() -> Option<(String, PathBuf)> {
             .map(str::to_string)
     };
     let (Some(file_url), Some(sums_url)) = (url_of(name), url_of("SHA256SUMS.txt")) else {
-        eprintln!("[aktualizace] vydání {tag} nemá {name} nebo SHA256SUMS.txt");
-        return None;
+        return Err(format!("Vydání {version} nemá instalačku pro tento systém ({name})"));
     };
-    let mut sums_resp = get(&sums_url)?;
-    let sums = sums_resp.body_mut().read_to_string().ok()?;
-    let Some(expected) = expected_hash(&sums, name) else {
-        eprintln!("[aktualizace] SHA256SUMS.txt neobsahuje {name}");
-        return None;
-    };
+    let mut sums_resp = get(&sums_url).ok_or("Nepodařilo se stáhnout kontrolní součty")?;
+    let sums = sums_resp.body_mut().read_to_string().map_err(|e| format!("Kontrolní součty: {e}"))?;
+    let expected = expected_hash(&sums, name).ok_or_else(|| format!("Kontrolní součty neobsahují {name}"))?;
 
     let target_dir = dir.join(&version);
     let path = target_dir.join(name);
     // už stažená a v pořádku (např. z minulého spuštění)
     if sha256_file(&path).as_deref() == Some(expected.as_str()) {
-        return Some((version, path));
+        return Ok(Some((version, path)));
     }
     // jiné (starší) stažené verze pryč
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&target_dir).ok()?;
+    std::fs::create_dir_all(&target_dir).map_err(|e| format!("Nejde vytvořit složku pro aktualizaci: {e}"))?;
 
+    set_status(|s| s.state = "downloading");
     let part = target_dir.join(format!("{name}.part"));
-    let resp = get(&file_url)?;
+    let resp = get(&file_url).ok_or("Nepodařilo se stáhnout aktualizaci")?;
+    let total = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
     let mut reader = resp.into_body().into_with_config().limit(1024 * 1024 * 1024).reader();
-    let mut file = std::fs::File::create(&part).ok()?;
+    let mut file = std::fs::File::create(&part).map_err(|e| format!("Nejde uložit aktualizaci: {e}"))?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
+    let mut got = 0u64;
     loop {
         let n = match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) => {
-                eprintln!("[aktualizace] stahování {name}: {e}");
                 let _ = std::fs::remove_file(&part);
-                return None;
+                return Err(format!("Stahování se přerušilo: {e}"));
             }
         };
         hasher.update(&buf[..n]);
-        if file.write_all(&buf[..n]).is_err() {
+        if let Err(e) = file.write_all(&buf[..n]) {
             let _ = std::fs::remove_file(&part);
-            return None;
+            return Err(format!("Nejde zapisovat na disk: {e}"));
+        }
+        got += n as u64;
+        if let Some(pct) = (got * 100).checked_div(total) {
+            set_status(|s| s.progress = pct.min(100) as u8);
         }
     }
     drop(file);
     if hex(&hasher.finalize()) != expected {
-        eprintln!("[aktualizace] {name}: nesedí kontrolní součet – zahazuji");
         let _ = std::fs::remove_file(&part);
-        return None;
+        return Err("Stažená aktualizace je poškozená (nesedí kontrolní součet) – zkusím to příště znovu".into());
     }
-    std::fs::rename(&part, &path).ok()?;
+    std::fs::rename(&part, &path).map_err(|e| format!("Nejde uložit aktualizaci: {e}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
     }
     eprintln!("[aktualizace] připravena verze {version}");
-    Some((version, path))
+    Ok(Some((version, path)))
+}
+
+// ---------------------------------------------------------------- historie a „co je nového“
+
+/// Jedna nainstalovaná verze (Nastavení → Historie aktualizací).
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Installed {
+    pub version: String,
+    /// unix čas prvního spuštění této verze
+    pub time: u64,
+    /// předchozí verze (žádná = první instalace)
+    #[serde(default)]
+    pub from: Option<String>,
+}
+
+fn history_path() -> PathBuf {
+    crate::shields::data_dir().join("aktualizace.json")
+}
+
+pub fn history() -> Vec<Installed> {
+    std::fs::read(history_path())
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// Při startu: když běží jiná verze než minule, zapíše ji do historie aktualizací.
+pub fn record_running_version() {
+    let current = env!("CARGO_PKG_VERSION");
+    let mut list = history();
+    if list.last().is_some_and(|l| l.version == current) {
+        return;
+    }
+    let from = list.last().map(|l| l.version.clone());
+    list.push(Installed { version: current.to_string(), time: now(), from });
+    if list.len() > 200 {
+        let extra = list.len() - 200;
+        list.drain(..extra);
+    }
+    if let Ok(json) = serde_json::to_vec_pretty(&list) {
+        let _ = std::fs::write(history_path(), json);
+    }
+}
+
+/// Seznam změn z `CHANGELOG.md` (je přímo v aplikaci): `[(verze, [změny])]`, nejnovější první.
+pub fn changelog() -> Vec<(String, Vec<String>)> {
+    parse_changelog(include_str!("../CHANGELOG.md"))
+}
+
+fn parse_changelog(text: &str) -> Vec<(String, Vec<String>)> {
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("## ") {
+            out.push((v.trim().to_string(), Vec::new()));
+        } else if let (Some(item), Some(last)) = (line.strip_prefix("- "), out.last_mut()) {
+            last.1.push(item.trim().to_string());
+        }
+    }
+    out
 }
 
 /// Spustí instalaci stažené verze. `Ok(())` = Ferrox se má hned zavřít
@@ -288,6 +435,16 @@ mod tests {
         assert!(is_newer("v1.0", "0.9.9"));
         assert!(!is_newer("v0.3.2", "0.3.2"));
         assert!(!is_newer("v0.3.1", "0.3.2"));
+    }
+
+    #[test]
+    fn changelog_parses() {
+        let c = parse_changelog("# Titulek\n\ntext\n\n## 0.3.5\n- a\n- b\n\n## 0.3.4\n- c\n");
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[0].0, "0.3.5");
+        assert_eq!(c[0].1, vec!["a", "b"]);
+        assert_eq!(c[1].1, vec!["c"]);
+        assert!(!changelog().is_empty());
     }
 
     #[test]

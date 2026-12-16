@@ -481,6 +481,72 @@
     $app.append(el('div', { class: 'card' }, el('h2', {}, 'Engine pro jednotlivé weby'), sites,
       el('div', { class: 'dim small', style: 'margin-top:10px' }, 'Automaticky v systémovém enginu: ' + (DATA.compat || []).join(', '))));
 
+    // ---------- Aktualizace
+    const up = DATA.update || {};
+    const when = (t) => t ? new Date(t * 1000).toLocaleString('cs-CZ', { day: 'numeric', month: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
+    const stateText = {
+      idle: 'Ještě nezkontrolováno',
+      checking: 'Kontroluji…',
+      downloading: `Stahuji verzi ${up.latest || ''}… ${up.progress || 0} %`,
+      ready: `Je připravená nová verze ${up.latest || ''}`,
+      latest: 'Máš nejnovější verzi',
+      error: 'Kontrola se nepovedla: ' + (up.error || ''),
+    }[up.state] || '';
+    const stateCls = { ready: 'running', latest: 'done', error: 'failed', checking: 'running', downloading: 'running' }[up.state] || '';
+    const busy = up.state === 'checking' || up.state === 'downloading';
+    const actions = el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' });
+    if (up.state === 'ready') {
+      actions.append(el('button', { class: 'btn primary', onclick: () => api('install_update') }, `Aktualizovat na ${up.latest}`));
+    }
+    const checkBtn = el('button', { class: 'btn', onclick: (e) => {
+      api('check_update'); e.target.textContent = 'Kontroluji…'; e.target.disabled = true; setTimeout(() => location.reload(), 1500);
+    } }, busy ? 'Kontroluji…' : 'Zkontrolovat aktualizace');
+    checkBtn.disabled = busy;
+    actions.append(checkBtn);
+    const updCard = el('div', { class: 'card' }, el('h2', {}, 'Aktualizace'),
+      el('div', { class: 'opt' },
+        el('div', { class: 'main' },
+          el('div', {}, `Nainstalovaná verze: `, el('b', {}, DATA.version || '')),
+          el('div', { class: 'small', style: 'margin-top:6px;display:flex;gap:8px;align-items:center;flex-wrap:wrap' },
+            stateText ? el('span', { class: 'state ' + stateCls }, stateText) : '',
+            up.checked ? el('span', { class: 'dim' }, 'naposledy ' + when(up.checked)) : '')),
+        actions),
+      el('div', { class: 'opt' },
+        el('div', { class: 'main' }, el('div', {}, 'Automatické aktualizace'),
+          el('div', { class: 'muted small' }, 'Ferrox se po spuštění a pak každých 6 hodin podívá po nové verzi, stáhne ji na pozadí a nabídne tlačítko Aktualizovat. Bez tvého kliknutí se nic nenainstaluje.')),
+        sw(DATA.autoUpdate !== false, (on) => api('set_auto_update', { on }))));
+    if (up.state === 'downloading') updCard.append(el('div', { class: 'bar' }, el('i', { style: `width:${Math.max(3, up.progress || 0)}%` })));
+    if ((up.state === 'ready' || up.state === 'downloading') && up.notes) {
+      updCard.append(el('div', { class: 'opt', style: 'display:block' },
+        el('div', { style: 'font-weight:600;margin-bottom:6px' }, `Co je nového ve verzi ${up.latest}`),
+        el('div', { class: 'muted small', style: 'white-space:pre-wrap;line-height:1.55' }, up.notes.replace(/^- /gm, '• '))));
+    }
+    $app.append(updCard);
+    // během kontroly / stahování se stránka sama obnovuje
+    if (busy) setTimeout(() => location.reload(), 1500);
+
+    const hist = DATA.updateHistory || [];
+    const histBox = el('div');
+    if (!hist.length) histBox.append(el('div', { class: 'muted small' }, 'Zatím žádná aktualizace.'));
+    for (const h of hist) {
+      histBox.append(el('div', { class: 'row' },
+        el('span', { class: 'state ' + (h.version === DATA.version ? 'done' : '') }, h.version),
+        el('div', { class: 'main' }, el('div', { class: 't' }, h.from ? `Aktualizováno z verze ${h.from}` : 'První instalace (od verze s historií aktualizací)')),
+        el('span', { class: 'dim small' }, when(h.time))));
+    }
+    $app.append(el('div', { class: 'card' }, el('h2', {}, 'Historie aktualizací'), histBox));
+
+    const notes = el('div');
+    for (const [ver, items] of DATA.changelog || []) {
+      const box = el('div', { class: 'opt', style: 'display:block' },
+        el('div', { style: 'font-weight:700;margin-bottom:6px' }, 'Ferrox ' + ver, ver === DATA.version ? el('span', { class: 'state done', style: 'margin-left:8px' }, 'nainstalováno') : ''));
+      const ul = el('ul', { class: 'muted small', style: 'margin:0;padding-left:18px;line-height:1.6' });
+      for (const it of items) ul.append(el('li', {}, it));
+      box.append(ul);
+      notes.append(box);
+    }
+    $app.append(el('div', { class: 'card' }, el('h2', {}, 'Co je nového'), notes));
+
     $app.append(el('div', { class: 'card' }, el('h2', {}, 'O aplikaci'),
       el('div', { class: 'muted small', html: `Ferrox ${DATA.version} · engine <b>Servo</b> (Rust, MPL 2.0) · štíty <b>adblock-rust</b> (Brave)<br>Data: <code></code>` }),
       el('div', { style: 'margin-top:12px;display:flex;gap:8px' },

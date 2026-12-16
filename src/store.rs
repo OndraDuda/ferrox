@@ -89,6 +89,9 @@ pub struct Settings {
     /// Weby, kde se nemá nabízet uložení hesla.
     #[serde(default)]
     pub pw_never: Vec<String>,
+    /// Automaticky kontrolovat a stahovat aktualizace Ferroxu.
+    #[serde(default = "yes")]
+    pub auto_update: bool,
 }
 
 fn yes() -> bool {
@@ -107,6 +110,7 @@ impl Default for Settings {
             search: default_search(),
             auto_compat: true,
             pw_never: Vec::new(),
+            auto_update: true,
         }
     }
 }
