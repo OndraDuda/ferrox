@@ -19,6 +19,7 @@ mod passwords;
 mod servo_engine;
 mod shields;
 mod store;
+mod suggest;
 mod surface;
 mod updater;
 #[cfg(windows)]
@@ -1133,6 +1134,22 @@ impl Browser {
         }
     }
 
+    /// Pošle liště data pro našeptávání (weby, stránky a dřívější hledání z historie a záložek).
+    fn send_suggestions(&self) {
+        let data = {
+            let d = lock(&self.store);
+            suggest::build(
+                d.history
+                    .iter()
+                    .filter(|h| !is_internal(&h.url))
+                    .map(|h| suggest::Visit { url: &h.url, title: &h.title, time: h.time }),
+                d.settings.bookmarks.iter().map(|b| (b.url.as_str(), b.title.as_str())),
+                store::now(),
+            )
+        };
+        let _ = self.ui.evaluate_script(&format!("window.rb && rb.suggestData({data})"));
+    }
+
     /// Nainstaluje staženou aktualizaci. Vrací `false` = zavřít Ferrox (nová verze se spustí sama).
     fn apply_update(&mut self) -> bool {
         let Some((version, path)) = self.update.clone() else {
@@ -1735,9 +1752,22 @@ impl Browser {
         }
     }
 
+    /// Má aktivní karta v Servu animaci (CSS animace, přechod, `requestAnimationFrame`)?
+    /// Servo pak potřebuje pravidelně „tikat“ – jinak se animace posune jen při pohybu myší
+    /// nebo dotazu na zprávy (sekání, prvky zaseknuté napůl rozmazané / průhledné).
+    fn servo_animating(&self) -> bool {
+        !self.minimized && self.servo_tab_active().is_some_and(|wv| wv.animating())
+    }
+
     fn next_poll(&self) -> Option<Instant> {
         let any = self.tabs.iter().any(|t| matches!(t.view, View::Servo(_)));
-        any.then(|| self.last_poll + self.poll_interval())
+        let poll = any.then(|| self.last_poll + self.poll_interval());
+        if self.servo_animating() {
+            // ~60 snímků za sekundu, dokud animace běží
+            let frame = Instant::now() + Duration::from_millis(16);
+            return Some(poll.map_or(frame, |p| p.min(frame)));
+        }
+        poll
     }
 
     fn paint(&mut self) {
@@ -1919,6 +1949,7 @@ impl Browser {
                         self.answer_ask(id, action);
                     }
                     "update" => return self.apply_update(),
+                    "suggest_data" => self.send_suggestions(),
                     // vlastní záhlaví okna (systémový pruh okna je skrytý)
                     "win_drag" => {
                         let _ = self.window.drag_window();

@@ -167,6 +167,22 @@
   .field.pretty #url { color: transparent; }
   .field:not(.pretty) #pretty { display: none; }
 
+  /* návrh z historie (našeptávání) – kliknutím se otevře */
+  #sugg {
+    display: none; align-items: center; gap: 7px; flex: none; max-width: 46%; height: 26px;
+    padding: 0 10px 0 8px; border-radius: 999px; font-size: 12px; font-weight: 600; color: var(--text);
+    background: rgba(var(--acc-rgb), .14); border: 1px solid rgba(var(--acc-rgb), .32);
+    transition: background .15s;
+  }
+  #sugg.on { display: flex; }
+  #sugg:hover { background: rgba(var(--acc-rgb), .24); }
+  #sugg svg { width: 13px; height: 13px; flex: none; color: var(--acc-soft); stroke-width: 2; }
+  #sugg .t, #sugg .d { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #sugg .t { min-width: 0; }
+  #sugg .d { color: var(--muted); font-weight: 500; flex: none; max-width: 60%; }
+  #sugg kbd { font: 600 10px var(--font); color: var(--dim); border: 1px solid var(--line-2); border-radius: 5px; padding: 1px 4px; flex: none; }
+  @media (max-width: 760px) { #sugg .t, #sugg kbd { display: none; } }
+
   #star { width: 30px; height: 30px; border-radius: 999px; color: var(--muted); }
   #star.on { color: var(--acc-soft); }
   #star.on svg { fill: var(--acc); stroke: var(--acc); filter: drop-shadow(0 0 6px rgba(var(--acc-rgb), .6)); }
@@ -327,6 +343,7 @@
         <input id="url" spellcheck="false" autocomplete="off" placeholder="Hledej nebo zadej adresu">
         <div id="pretty"></div>
       </div>
+      <button id="sugg" tabindex="-1"></button>
       <button class="ib" id="star" title="Záložka (Ctrl+D)">
         <svg viewBox="0 0 24 24"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z"/></svg>
       </button>
@@ -578,13 +595,97 @@
     setTimeout(() => urlEl.select(), 0);
   });
   urlEl.addEventListener('blur', () => { if (state) { urlEl.value = state.url; renderPretty(state.url); } });
+  // ---------- našeptávání z historie: „you“ → youtube.com (doplní se rovnou do řádku)
+  let sugg = null;     // { s: weby, p: stránky, q: dřívější hledání } – pošle Rust při kliknutí do řádku
+  let compl = null;    // aktuální návrh { m, text } – text = co je v řádku i s doplněním
+  const ICON_SITE = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>';
+  const ICON_SEARCH = '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>';
+  const norm = (v) => v.toLowerCase().replace(/^[a-z][a-z0-9+.-]*:\/\//, '').replace(/^www\./, '');
+  const bestMatch = (typed) => {
+    if (!sugg || !typed.trim()) return null;
+    const plain = typed === typed.trim() && !/^[a-z][a-z0-9+.-]*:\/\//i.test(typed) && !/^www\./i.test(typed);
+    if (!/\s/.test(typed)) {   // s mezerou už to je hledání, ne adresa
+      const t = norm(typed.trim());
+      for (const [d, u, title] of sugg.s) if (d.startsWith(t)) return { kind: 'site', d, u, title, inline: plain };
+      for (const [d, u, title] of sugg.p) if (d.startsWith(t)) return { kind: 'page', d, u, title, inline: plain };
+    }
+    const low = typed.toLowerCase();
+    for (const [q] of sugg.q) {
+      if (q.length > typed.length && q.toLowerCase().startsWith(low)) return { kind: 'search', d: q, q, inline: true };
+    }
+    // shoda v názvu webu („tube“ → YouTube) – jen tlačítko, nic se nedoplní
+    const t = norm(typed.trim());
+    if (t.length >= 3) {
+      for (const [d, u, title] of sugg.s) if (title && title.toLowerCase().includes(t)) return { kind: 'site', d, u, title, inline: false };
+    }
+    return null;
+  };
+  const showSugg = (m) => {
+    const b = $('sugg');
+    if (!m) { b.classList.remove('on'); return; }
+    b.innerHTML = m.kind === 'search' ? ICON_SEARCH : ICON_SITE;
+    const t = document.createElement('span'); t.className = 't';
+    const d = document.createElement('span'); d.className = 'd';
+    if (m.kind === 'search') { t.textContent = m.q; d.textContent = 'hledat'; }
+    else { t.textContent = m.title || ''; d.textContent = m.d; }
+    if (t.textContent) b.append(t);
+    b.append(d);
+    const k = document.createElement('kbd'); k.textContent = 'Enter'; b.append(k);
+    b.title = m.kind === 'search' ? 'Znovu vyhledat: ' + m.q : 'Otevřít ' + (m.u || m.d);
+    b.classList.add('on');
+  };
+  const clearSugg = () => { compl = null; showSugg(null); };
+  const openMatch = (m) => {
+    send('navigate', { input: m.kind === 'search' ? m.q : m.u });
+    clearSugg();
+    urlEl.blur();
+  };
+  urlEl.addEventListener('focus', () => send('suggest_data'));
+  urlEl.addEventListener('input', (e) => {
+    const typed = urlEl.value;
+    const deleting = (e.inputType || '').startsWith('delete');
+    const m = bestMatch(typed);
+    compl = null;
+    if (m && m.inline && !deleting && urlEl.selectionStart === typed.length) {
+      const rest = m.kind === 'search' ? m.q.slice(typed.length) : m.d.slice(norm(typed).length);
+      if (rest) {
+        urlEl.value = typed + rest;
+        urlEl.setSelectionRange(typed.length, urlEl.value.length);
+      }
+    }
+    if (m) compl = { m, text: urlEl.value };
+    showSugg(m);
+  });
+  urlEl.addEventListener('blur', clearSugg);
+  // mousedown (ne click) – jinak by řádek ztratil fokus a návrh zmizel dřív, než se klik zpracuje
+  $('sugg').addEventListener('mousedown', (e) => { e.preventDefault(); if (compl) openMatch(compl.m); });
+  rb.suggestData = (data) => { sugg = data; };
+
   urlEl.addEventListener('keydown', (e) => {
+    const inlineOn = compl && compl.text === urlEl.value && urlEl.selectionEnd === urlEl.value.length
+      && urlEl.selectionStart < urlEl.value.length;
     if (e.key === 'Enter') {
       const v = urlEl.value.trim();
+      // doplněný návrh (nebo přesně napsaná adresa z historie) → rovnou jeho adresa
+      if (compl && compl.text === urlEl.value && compl.m.kind !== 'search' && (inlineOn || norm(v) === compl.m.d)) {
+        openMatch(compl.m);
+        return;
+      }
       if (v) send('navigate', { input: v });
+      clearSugg();
       urlEl.blur();
     } else if (e.key === 'Escape') {
+      if (inlineOn) {   // první Esc zruší jen doplnění
+        e.preventDefault();
+        urlEl.value = urlEl.value.slice(0, urlEl.selectionStart);
+        clearSugg();
+        return;
+      }
       urlEl.blur();
+    } else if ((e.key === 'Tab' || e.key === 'ArrowRight') && inlineOn) {
+      // přijmout doplnění a psát dál
+      e.preventDefault();
+      urlEl.setSelectionRange(urlEl.value.length, urlEl.value.length);
     }
   });
 
