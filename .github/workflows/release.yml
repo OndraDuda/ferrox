@@ -1,4 +1,6 @@
-# Sestaví Ferrox pro Windows, macOS a Linux a nahraje instalačky do GitHub Release.
+# Sestaví Ferrox pro Windows, macOS a Linux a nahraje instalačky do veřejného repa
+# OndraDuda/ferrox-releases (odtud si nainstalovaný Ferrox stahuje aktualizace).
+# Novou aktualizaci vydáš tak, že zvýšíš `version` v Cargo.toml (+ Cargo.lock) a spustíš build.
 # Spuštění: pushni tag (např. `git tag v0.2.0 && git push --tags`)
 #           nebo ručně v záložce Actions → "Build & Release" → Run workflow.
 #
@@ -154,20 +156,23 @@ jobs:
           path: dist/Ferrox-macOS.dmg
 
   release:
-    if: startsWith(github.ref, 'refs/tags/')
+    # tag v* nebo ruční spuštění na main → vydání do veřejného repa s instalačkami
+    # (zdroják zůstává soukromý; odtud si Ferrox stahuje automatické aktualizace)
+    if: startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main'
     needs: [windows, linux, macos]
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
       id-token: write
       attestations: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
       - name: Kontrolní součty
-        run: cd dist && sha256sum Ferrox-* > SHA256SUMS.txt
+        run: cd dist && sha256sum Ferrox-* > SHA256SUMS.txt && cat SHA256SUMS.txt
       # podepsaný záznam, že soubory postavil tento workflow z tohoto commitu
       # (ověření: gh attestation verify Ferrox-Setup.exe -R OndraDuda/ferrox)
       - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
@@ -177,11 +182,25 @@ jobs:
             dist/Ferrox-Setup.exe
             dist/Ferrox-macOS.dmg
             dist/Ferrox-x86_64.AppImage
-      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
-        with:
-          name: Ferrox ${{ github.ref_name }}
-          files: |
-            dist/Ferrox-Setup.exe
-            dist/Ferrox-macOS.dmg
-            dist/Ferrox-x86_64.AppImage
-            dist/SHA256SUMS.txt
+      # Secret RELEASES_TOKEN = fine-grained token jen pro repo OndraDuda/ferrox-releases
+      # s oprávněním Contents: Read and write (Settings → Secrets and variables → Actions).
+      - name: Vydání do OndraDuda/ferrox-releases
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+          REPO: OndraDuda/ferrox-releases
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::Chybí secret RELEASES_TOKEN – instalačky jsou jen v Artifacts, aktualizace se nevydala"
+            exit 1
+          fi
+          VERSION=$(grep -m1 '^version' Cargo.toml | cut -d '"' -f2)
+          TAG="v$VERSION"
+          FILES="dist/Ferrox-Setup.exe dist/Ferrox-macOS.dmg dist/Ferrox-x86_64.AppImage dist/SHA256SUMS.txt"
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            # stejná verze znovu → jen přepsat soubory (aktualizaci dostane jen ten, kdo má starší verzi)
+            gh release upload "$TAG" $FILES -R "$REPO" --clobber
+          else
+            gh release create "$TAG" $FILES -R "$REPO" --title "Ferrox $VERSION" --latest \
+              --notes "Ferrox $VERSION – Windows (Ferrox-Setup.exe), macOS (Ferrox-macOS.dmg), Linux (Ferrox-x86_64.AppImage). Nainstalovaný Ferrox si tuhle verzi stáhne sám."
+          fi
+          echo "Vydáno: https://github.com/$REPO/releases/tag/$TAG"
