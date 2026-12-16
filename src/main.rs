@@ -2203,7 +2203,8 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
 }
 
 /// Stáhne soubor (vedlejší vlákno). `progress(staženo, celkem)` se volá max. 4× za sekundu.
-fn download_to(url: &str, _path: &Path, mut file: std::fs::File, progress: impl Fn(u64, u64)) -> bool {
+#[cfg_attr(not(windows), allow(unused_variables))]
+fn download_to(url: &str, path: &Path, mut file: std::fs::File, progress: impl Fn(u64, u64)) -> bool {
     use std::io::{Read, Write};
     let resp = match ureq::get(url).header("User-Agent", concat!("Mozilla/5.0 Ferrox/", env!("CARGO_PKG_VERSION"))).call() {
         Ok(r) => r,
