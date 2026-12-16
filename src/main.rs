@@ -20,6 +20,7 @@ mod servo_engine;
 mod shields;
 mod store;
 mod surface;
+mod updater;
 #[cfg(windows)]
 mod win_block;
 
@@ -94,6 +95,8 @@ pub enum UserEvent {
     /// naše stahování (pro Servo): průběh a konec
     DlProgress(u64, u64, u64),
     DlDone(u64, bool),
+    /// na pozadí se stáhla a ověřila nová verze: (verze, cesta k instalačce)
+    UpdateReady(String, PathBuf),
 }
 
 // ---------------------------------------------------------------- karty
@@ -171,6 +174,8 @@ struct Browser {
     blocker: Rc<cb_block::ContentBlocker>,
     /// první stránka čeká, než se načtou pravidla adblocku
     pending_start: Option<String>,
+    /// stažená a ověřená nová verze čekající na kliknutí na Aktualizovat: (verze, instalačka)
+    update: Option<(String, PathBuf)>,
     /// Linux: GTK kontejner, do kterého se skládají webview
     #[cfg(target_os = "linux")]
     fixed: gtk::Fixed,
@@ -686,6 +691,7 @@ impl Browser {
             "maximized": self.window.is_maximized(),
             "canSwitch": servo_available && !internal,
             "downloads": downloads,
+            "update": self.update.as_ref().map(|(v, _)| v.clone()),
         });
         let _ = self.ui.evaluate_script(&format!("window.rb && rb.render({state})"));
         self.window.set_title(&format!("{} – Ferrox", tab.title));
@@ -1118,6 +1124,26 @@ impl Browser {
             let url = format!("{origin}/");
             let msg = json!({ "origin": origin, "username": username, "password": password });
             self.offer_save_password(&url, &msg);
+        }
+    }
+
+    /// Nainstaluje staženou aktualizaci. Vrací `false` = zavřít Ferrox (nová verze se spustí sama).
+    fn apply_update(&mut self) -> bool {
+        let Some((version, path)) = self.update.clone() else {
+            self.toast("Žádná aktualizace není připravená");
+            return true;
+        };
+        match updater::install(&path) {
+            Ok(()) => {
+                eprintln!("[aktualizace] instaluji verzi {version}");
+                false
+            }
+            Err(e) => {
+                self.update = None;
+                self.push_state();
+                self.toast(&e);
+                true
+            }
         }
     }
 
@@ -1857,8 +1883,12 @@ impl Browser {
                     "key" => return self.command(msg["k"].as_str().unwrap_or("")),
                     "ask" => {
                         let (id, action) = (msg["id"].as_str().unwrap_or(""), msg["action"].as_str().unwrap_or(""));
+                        if id == "update" {
+                            return if action == "update" { self.apply_update() } else { true };
+                        }
                         self.answer_ask(id, action);
                     }
+                    "update" => return self.apply_update(),
                     // vlastní záhlaví okna (systémový pruh okna je skrytý)
                     "win_drag" => {
                         let _ = self.window.drag_window();
@@ -2001,6 +2031,19 @@ impl Browser {
                 self.push_state();
             }
 
+            UserEvent::UpdateReady(version, path) => {
+                let first = self.update.as_ref().map(|(v, _)| v != &version).unwrap_or(true);
+                self.update = Some((version.clone(), path));
+                self.push_state();
+                if first {
+                    let ask = json!({
+                        "id": "update",
+                        "text": format!("Je připravená nová verze Ferrox {version}"),
+                        "actions": [["update", "Aktualizovat"], ["later", "Později"]],
+                    });
+                    let _ = self.ui.evaluate_script(&format!("window.rb && rb.ask({ask})"));
+                }
+            }
             UserEvent::DlProgress(id, got, total) => {
                 if let Some(dl) = lock(&self.store).downloads.iter_mut().find(|d| d.id == id) {
                     dl.received = got;
@@ -2463,6 +2506,20 @@ fn main() -> wry::Result<()> {
     *shields.engine.borrow_mut() = Some(shields::build_engine(&shields::load_cached_lists()));
     let store: Store = Arc::new(Mutex::new(data));
 
+    // --- automatické aktualizace: kontrola chvíli po startu a pak každých 6 hodin
+    {
+        let p = proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(8));
+            loop {
+                if let Some((version, path)) = updater::check_and_download() {
+                    let _ = p.send_event(UserEvent::UpdateReady(version, path));
+                }
+                std::thread::sleep(updater::CHECK_EVERY);
+            }
+        });
+    }
+
     if shields::lists_need_update() {
         let p = proxy.clone();
         std::thread::spawn(move || {
@@ -2606,6 +2663,7 @@ fn main() -> wry::Result<()> {
         #[cfg(not(windows))]
         blocker,
         pending_start: None,
+        update: None,
         #[cfg(target_os = "linux")]
         fixed,
         #[cfg(target_os = "macos")]

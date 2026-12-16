@@ -120,6 +120,20 @@
   .ib:disabled { color: #45434c; }
   #reload.spinning svg { animation: spin 1s linear infinite; }
 
+  /* připravená aktualizace */
+  #upd {
+    display: none; align-items: center; gap: 6px; height: 30px; padding: 0 11px 0 9px; margin: 0 4px;
+    border-radius: 10px; flex: none; font-size: 12px; font-weight: 700; color: #1a0a04;
+    background: linear-gradient(135deg, var(--acc-soft), var(--acc));
+    box-shadow: 0 0 0 1px rgba(var(--acc-rgb), .35), 0 4px 14px rgba(var(--acc-rgb), .25);
+    transition: transform .18s var(--ease), filter .18s;
+  }
+  #upd.on { display: flex; }
+  #upd:hover { filter: brightness(1.08); }
+  #upd:active { transform: scale(.95); }
+  #upd svg { width: 15px; height: 15px; stroke-width: 2.2; }
+  @media (max-width: 680px) { #upd span { display: none; } #upd { padding: 0 8px; } }
+
   #omni {
     position: relative; flex: 1; height: 36px; margin: 0 8px;
     display: flex; align-items: center; gap: 9px; padding: 0 5px 0 14px;
@@ -344,6 +358,9 @@
       <svg viewBox="0 0 24 24"><path d="M12 4v11M7 10.5l5 5 5-5M5 19.5h14"/></svg>
       <span id="dlBadge">0</span>
     </button>
+    <button id="upd" title="Nainstalovat novou verzi Ferroxu (prohlížeč se na chvíli zavře)">
+      <svg viewBox="0 0 24 24"><path d="M12 15V4M7 8.5l5-5 5 5M5 19.5h14"/></svg><span>Aktualizovat</span>
+    </button>
     <button class="ib" id="settings" title="Nastavení">
       <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2.8v2.4M12 18.8v2.4M4.2 7.5l2.1 1.2M17.7 15.3l2.1 1.2M4.2 16.5l2.1-1.2M17.7 8.7l2.1-1.2"/><circle cx="12" cy="12" r="7"/></svg>
     </button>
@@ -523,6 +540,9 @@
       const dl = $('dl');
       dl.classList.toggle('active', s.downloads > 0);
       $('dlBadge').textContent = s.downloads;
+      const upd = $('upd');
+      upd.classList.toggle('on', !!s.update);
+      if (s.update) upd.title = `Nainstalovat Ferrox ${s.update} (prohlížeč se na chvíli zavře a sám znovu otevře)`;
       document.title = s.title;
     },
     ask(q) {
@@ -578,6 +598,7 @@
   $('engine').onclick = () => send('engine');
   $('hist').onclick = () => send('history');
   $('dl').onclick = () => send('downloads');
+  $('upd').onclick = () => send('update');
   $('settings').onclick = () => send('settings');
   $('keys').onclick = () => send('passwords');
   // klávesnice patří liště (ne stránce v Servu)
