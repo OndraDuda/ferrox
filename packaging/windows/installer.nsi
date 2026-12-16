@@ -51,6 +51,7 @@ VIAddVersionKey /LANG=1029 "ProductVersion" "${VERSION}"
 ; ---------------------------------------------------------------- vzhled
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
+!include "FileFunc.nsh"
 
 !define MUI_ICON   "..\..\assets\icon.ico"
 !define MUI_UNICON "..\..\assets\icon.ico"
@@ -73,6 +74,26 @@ VIAddVersionKey /LANG=1029 "ProductVersion" "${VERSION}"
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "Czech"
+
+; ---------------------------------------------------------------- aktualizace z Ferroxu
+; Ferrox spouští staženou aktualizaci jako `Ferrox-Setup.exe /S /relaunch`:
+; počkat, až se prohlížeč sám zavře, nainstalovat do stejné složky a znovu ho spustit.
+Var UPDATE
+Function .onInit
+  StrCpy $UPDATE "0"
+  ${GetParameters} $R0
+  ClearErrors
+  ${GetOptions} $R0 "/relaunch" $R1
+  ${IfNot} ${Errors}
+    StrCpy $UPDATE "1"
+  ${EndIf}
+FunctionEnd
+
+Function .onInstSuccess
+  ${If} $UPDATE == "1"
+    Exec '"$INSTDIR\${EXE}"'
+  ${EndIf}
+FunctionEnd
 
 ; ---------------------------------------------------------------- kontrola WebView2
 Var WV2
@@ -103,6 +124,10 @@ FunctionEnd
 ; ---------------------------------------------------------------- instalace
 Section "${APP} (povinné)" SecMain
   SectionIn RO
+  ; aktualizace: Ferrox se zavírá sám – dát mu chvilku, ať si uloží nastavení
+  ${If} $UPDATE == "1"
+    Sleep 2500
+  ${EndIf}
   ; zavřít běžící prohlížeč, ať jde přepsat
   nsExec::Exec 'taskkill /f /im ${EXE}'
 
@@ -160,6 +185,11 @@ Section "${APP} (povinné)" SecMain
 SectionEnd
 
 Section "Zástupce na ploše" SecDesktop
+  ; při aktualizaci nevytvářet zástupce, kterého si uživatel dřív nevybral (nebo ho smazal)
+  ${If} $UPDATE == "1"
+  ${AndIfNot} ${FileExists} "$DESKTOP\${APP}.lnk"
+    Return
+  ${EndIf}
   CreateShortCut "$DESKTOP\${APP}.lnk" "$INSTDIR\${EXE}" "" "$INSTDIR\${EXE}" 0
 SectionEnd
 
