@@ -1,16 +1,18 @@
 // Vkládá se do každé stránky (hlavní rám) ještě před jejími skripty.
 // 1) klávesové zkratky prohlížeče fungují i když je fokus ve stránce
 // 2) kosmetické filtry adblocku – sbírá třídy/id prvků a Rust vrátí CSS, které schová reklamy
-// Servo zatím neumí `background-clip: text` (přechodový text) – místo neviditelného textu
-// v barevném obdélníku ukážeme text v barvě přechodu. Běží jen v enginu Servo.
+// Servo zatím neumí `background-clip: text` (přechodový text) ani `-webkit-text-stroke` (obrysový
+// text) – místo neviditelného textu ukážeme text v barvě obrysu, nebo v první viditelné barvě
+// přechodu (např. nadpis „QUANTUM RACING SERIES“ na qrstv.eu). Běží jen v enginu Servo.
 (() => {
   if (!window.__ferroxQ || window.__ferroxGradFix) return;
   window.__ferroxGradFix = true;
-  const transparent = (c) => !c || c === 'transparent' || /rgba\([^)]*,\s*0\)$/.test(c);
-  const firstColor = (bg) => {
-    const m = bg.match(/rgba?\([^)]*\)|#[0-9a-f]{3,8}\b/i);
-    return m ? m[0] : '#ffffff';
-  };
+  const transparent = (c) => !c || c === 'transparent' || /rgba\([^)]*,\s*0(\.0+)?\)$/.test(c);
+  // první barva přechodu, která není průhledná (lesk „průhledná → barva → průhledná“ začíná průhlednou)
+  const firstColor = (bg) =>
+    (bg.match(/rgba?\([^)]*\)|#[0-9a-f]{3,8}\b/gi) || []).find((c) => !transparent(c)) || '';
+  // poloprůhledná barva → plná, aby text nebyl vidět jen napůl
+  const opaque = (c) => c.replace(/^rgba\(([^,]+),([^,]+),([^,]+),[^)]*\)$/, 'rgb($1,$2,$3)');
   const fix = (root) => {
     const all = (root || document).querySelectorAll('*');
     for (let i = 0; i < all.length && i < 4000; i++) {
@@ -20,15 +22,25 @@
       for (const n of el.childNodes) if (n.nodeType === 3 && n.data.trim()) { hasText = true; break; }
       if (!hasText) continue;
       const cs = getComputedStyle(el);
-      if (!cs.backgroundImage || !cs.backgroundImage.includes('gradient')) continue;
       const fill = cs.webkitTextFillColor || cs.getPropertyValue('-webkit-text-fill-color');
       if (!transparent(cs.color) && !transparent(fill)) continue;
-      const color = firstColor(cs.backgroundImage);
+      const gradient = !!cs.backgroundImage && cs.backgroundImage.includes('gradient');
+      const strokeW = parseFloat(cs.getPropertyValue('-webkit-text-stroke-width')) || 0;
+      const strokeC = cs.getPropertyValue('-webkit-text-stroke-color');
+      const stroke = strokeW > 0 && !transparent(strokeC) ? strokeC : '';
+      if (!gradient && !stroke) continue;
+      const parent = el.parentElement ? getComputedStyle(el.parentElement).color : '';
+      const color = opaque(
+        stroke || firstColor(cs.backgroundImage) || (transparent(parent) ? '' : parent) || '#ffffff',
+      );
       el.dataset.ferroxGrad = '1';
-      el.style.setProperty('background-image', 'none', 'important');
-      el.style.setProperty('background-color', 'transparent', 'important');
+      if (gradient) {
+        el.style.setProperty('background-image', 'none', 'important');
+        el.style.setProperty('background-color', 'transparent', 'important');
+      }
       el.style.setProperty('color', color, 'important');
       el.style.setProperty('-webkit-text-fill-color', color, 'important');
+      el.style.setProperty('-webkit-text-stroke-width', '0', 'important');
     }
   };
   let pending = false;
