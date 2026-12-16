@@ -170,6 +170,49 @@ pub fn build_engine(lists: &[String]) -> Engine {
     Engine::new_with_filter_set(set)
 }
 
+/// Zkompilovaný adblock engine na disku – načte se za pár milisekund místo parsování
+/// statisíců pravidel (to trvá i sekundu a zdržovalo start).
+fn engine_cache() -> PathBuf {
+    data_dir().join("stity-engine.dat")
+}
+
+/// Je uložený engine novější než seznamy i než samotný Ferrox (vestavěná pravidla, verze crate)?
+fn engine_cache_fresh(cache: &std::path::Path) -> bool {
+    let Ok(cached) = fs::metadata(cache).and_then(|m| m.modified()) else {
+        return false;
+    };
+    let exe = std::env::current_exe().ok().and_then(|e| fs::metadata(e).and_then(|m| m.modified()).ok());
+    let lists = FILTER_LISTS
+        .iter()
+        .filter_map(|(name, _)| fs::metadata(lists_dir().join(format!("{name}.txt"))).and_then(|m| m.modified()).ok());
+    exe.into_iter().chain(lists).all(|t| t <= cached)
+}
+
+/// Engine z mezipaměti, nebo (když je zastaralá) postavený ze seznamů a uložený pro příště.
+pub fn load_engine() -> Engine {
+    let cache = engine_cache();
+    if engine_cache_fresh(&cache) {
+        if let Ok(bytes) = fs::read(&cache) {
+            let mut engine = Engine::default();
+            if engine.deserialize(&bytes).is_ok() {
+                return engine;
+            }
+        }
+    }
+    rebuild_engine()
+}
+
+/// Postaví engine ze stažených seznamů a uloží ho do mezipaměti.
+pub fn rebuild_engine() -> Engine {
+    let engine = build_engine(&load_cached_lists());
+    let cache = engine_cache();
+    let tmp = cache.with_extension("tmp");
+    if fs::write(&tmp, engine.serialize()).is_ok() {
+        let _ = fs::rename(&tmp, &cache);
+    }
+    engine
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 /// Linux/macOS: převede filtry na „content blocker“ pravidla pro WebKit (JSON formát Safari).
 /// Brave na iOS to dělá stejně. Kosmetiku řeší `content.js`, sem jdou jen síťová pravidla.

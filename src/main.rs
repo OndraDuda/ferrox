@@ -152,6 +152,12 @@ struct Browser {
     pending: HashMap<u64, (u32, PendingControl)>,
     next_token: u64,
     last_poll: Instant,
+    /// kolik dotazů na zprávy ze stránky (Servo) proběhlo od poslední aktivity – podle toho
+    /// se dotazuje méně často (nečinná stránka nebudí procesor 4× za sekundu)
+    idle_polls: u32,
+    /// okno je aktivní (v popředí) / minimalizované – na pozadí šetříme procesor
+    focused: bool,
+    minimized: bool,
     /// heslo čekající na potvrzení uložení: (id dotazu, původ, jméno, heslo)
     pw_pending: Option<(u64, String, String, String)>,
     /// tajné číslo pro každou kartu – dostane ho jen hlavní rám stránky; `login_save` bez něj
@@ -1445,6 +1451,8 @@ impl Browser {
                 self.push_state();
             }
             SEvent::Load(id, status) => {
+                // načítá se stránka → zprávy (štíty, hesla) vyzvedávat hned
+                self.idle_polls = 0;
                 let started = matches!(status, servo::LoadStatus::Started);
                 let done = matches!(status, servo::LoadStatus::Complete | servo::LoadStatus::Stopped);
                 if let Some(tab) = self.tab_mut(id) {
@@ -1681,14 +1689,35 @@ impl Browser {
     }
 
     /// Vyzvedne zprávy ze stránek v Servu (window.ipc.postMessage).
+    /// Jak často se ptát stránek v Servu na zprávy: rychle při otevřeném menu, pomaleji, když
+    /// se nic neděje, a ještě pomaleji, když je okno na pozadí nebo minimalizované.
+    fn poll_interval(&self) -> Duration {
+        let ms = if !self.pending.is_empty() {
+            60
+        } else if self.minimized {
+            2000
+        } else if !self.focused {
+            1000
+        } else if self.idle_polls > 12 {
+            600
+        } else {
+            250
+        };
+        Duration::from_millis(ms)
+    }
+
+    /// Uživatel nebo stránka něco dělá → zase se ptát často.
+    fn wake_polling(&mut self) {
+        self.idle_polls = 0;
+    }
+
     fn poll_servo(&mut self) {
         let now = Instant::now();
-        let fast = !self.pending.is_empty();
-        let interval = if fast { Duration::from_millis(60) } else { Duration::from_millis(250) };
-        if now.duration_since(self.last_poll) < interval {
+        if now.duration_since(self.last_poll) < self.poll_interval() {
             return;
         }
         self.last_poll = now;
+        self.idle_polls = self.idle_polls.saturating_add(1);
         for tab in &self.tabs {
             let View::Servo(wv) = &tab.view else { continue };
             // aktivní karta pořád, ostatní jen chvíli po načtení
@@ -1708,11 +1737,12 @@ impl Browser {
 
     fn next_poll(&self) -> Option<Instant> {
         let any = self.tabs.iter().any(|t| matches!(t.view, View::Servo(_)));
-        any.then(|| self.last_poll + if self.pending.is_empty() { Duration::from_millis(250) } else { Duration::from_millis(60) })
+        any.then(|| self.last_poll + self.poll_interval())
     }
 
     fn paint(&mut self) {
-        if !self.needs_paint {
+        // minimalizované okno nekreslit (needs_paint zůstane → vykreslí se po obnovení)
+        if !self.needs_paint || self.minimized {
             return;
         }
         self.needs_paint = false;
@@ -1925,6 +1955,7 @@ impl Browser {
             UserEvent::Content(id, body) => return self.content_message(id, &body),
 
             UserEvent::ServoIpc(id, body) => {
+                self.wake_polling();
                 let msgs: Vec<String> = serde_json::from_str(&body).unwrap_or_default();
                 for m in msgs {
                     if !self.content_message(id, &m) {
@@ -1973,9 +2004,8 @@ impl Browser {
             UserEvent::OpenTab(url) => self.new_tab(&url, true),
 
             UserEvent::FiltersDownloaded => {
-                let lists = shields::load_cached_lists();
-                *self.shields.engine.borrow_mut() = Some(shields::build_engine(&lists));
-                eprintln!("[štíty] aktualizováno, načteno {} seznamů", lists.len());
+                *self.shields.engine.borrow_mut() = Some(shields::rebuild_engine());
+                eprintln!("[štíty] seznamy aktualizovány");
                 #[cfg(not(windows))]
                 spawn_content_rules(self.proxy.clone());
             }
@@ -2503,7 +2533,7 @@ fn main() -> wry::Result<()> {
     let disabled: HashSet<String> = data.settings.shields_disabled.iter().cloned().collect();
     let shields = Rc::new(Shields::new(disabled, total_blocked.clone()));
     *shields.domains.borrow_mut() = data.settings.blocked_domains.clone();
-    *shields.engine.borrow_mut() = Some(shields::build_engine(&shields::load_cached_lists()));
+    *shields.engine.borrow_mut() = Some(shields::load_engine());
     let store: Store = Arc::new(Mutex::new(data));
 
     // --- automatické aktualizace: kontrola chvíli po startu a pak každých 6 hodin
@@ -2657,6 +2687,9 @@ fn main() -> wry::Result<()> {
         clipboard: RefCell::new(None),
         next_token: 0x1234_5678_9abc_def0 ^ store::now(),
         last_poll: Instant::now(),
+        idle_polls: 0,
+        focused: true,
+        minimized: false,
         pw_pending: None,
         vault_used: Instant::now(),
         vault_nag: None,
@@ -2698,7 +2731,14 @@ fn main() -> wry::Result<()> {
         match event {
             Event::WindowEvent { event, .. } => match event {
                 WindowEvent::CloseRequested => keep = false,
+                WindowEvent::Focused(f) => {
+                    browser.focused = f;
+                    browser.wake_polling();
+                }
                 WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                    // Windows hlásí minimalizaci jako velikost 0×0
+                    let inner = browser.window.inner_size();
+                    browser.minimized = inner.width == 0 || inner.height == 0;
                     let scale = browser.scale();
                     if let Some(servo) = &mut browser.servo {
                         if (servo.scale as f64 - scale).abs() > f64::EPSILON {
@@ -2723,6 +2763,7 @@ fn main() -> wry::Result<()> {
                     browser.window_pointer("move", 0, (0.0, 0.0));
                 }
                 WindowEvent::MouseInput { state, button, .. } => {
+                    browser.wake_polling();
                     let b = match button {
                         MouseButton::Left => 0,
                         MouseButton::Middle => 1,
@@ -2734,6 +2775,7 @@ fn main() -> wry::Result<()> {
                     browser.window_pointer(kind, b, (0.0, 0.0));
                 }
                 WindowEvent::MouseWheel { delta, .. } => {
+                    browser.wake_polling();
                     let (dx, dy) = match delta {
                         MouseScrollDelta::LineDelta(x, y) => (x as f64 * 60.0, y as f64 * 60.0),
                         MouseScrollDelta::PixelDelta(p) => (p.x, p.y),
@@ -2741,7 +2783,10 @@ fn main() -> wry::Result<()> {
                     };
                     browser.window_pointer("wheel", 0, (dx, dy));
                 }
-                WindowEvent::KeyboardInput { event, .. } => keep = browser.key(&event),
+                WindowEvent::KeyboardInput { event, .. } => {
+                    browser.wake_polling();
+                    keep = browser.key(&event);
+                }
                 _ => {}
             },
             // macOS: odkazy/soubory otevřené z jiných aplikací (výchozí prohlížeč)
@@ -2758,6 +2803,9 @@ fn main() -> wry::Result<()> {
             Event::MainEventsCleared => {
                 // Linux: myš z GTK plochy
                 let pointers: Vec<Pointer> = std::mem::take(&mut *browser.pointer_queue.borrow_mut());
+                if pointers.iter().any(|p| !matches!(p, Pointer::Move(..) | Pointer::Leave)) {
+                    browser.wake_polling();
+                }
                 for p in pointers {
                     browser.pointer(p);
                 }

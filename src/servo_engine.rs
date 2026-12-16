@@ -229,6 +229,15 @@ fn web_preferences() -> Preferences {
     p.dom_storage_manager_api_enabled = true;
     p.dom_cookiestore_enabled = true;
     // (schránku, notifikace a polohu necháváme vypnuté – soukromí)
+
+    // ---- výkon a paměť
+    // layout využije víc jader (výchozí jsou 3 vlákna), ale nechá jádro pro okno a JavaScript
+    let cores = std::thread::available_parallelism().map(|n| n.get() as u64).unwrap_or(4);
+    p.layout_threads = cores.saturating_sub(2).clamp(3, 6);
+    // gamepady nepotřebujeme – vlákno, které je pořád dokola zjišťuje, by jen pálilo procesor
+    p.dom_gamepad_enabled = false;
+    // historie Zpět/Vpřed drží celé stránky v paměti – 10 kroků stačí (výchozí 20)
+    p.session_history_max_length = 10;
     p
 }
 

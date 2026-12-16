@@ -13,49 +13,84 @@
     (bg.match(/rgba?\([^)]*\)|#[0-9a-f]{3,8}\b/gi) || []).find((c) => !transparent(c)) || '';
   // poloprůhledná barva → plná, aby text nebyl vidět jen napůl
   const opaque = (c) => c.replace(/^rgba\(([^,]+),([^,]+),([^,]+),[^)]*\)$/, 'rgb($1,$2,$3)');
-  const fix = (root) => {
-    const all = (root || document).querySelectorAll('*');
-    for (let i = 0; i < all.length && i < 4000; i++) {
-      const el = all[i];
-      if (el.dataset.ferroxGrad) continue;
-      let hasText = false;
-      for (const n of el.childNodes) if (n.nodeType === 3 && n.data.trim()) { hasText = true; break; }
-      if (!hasText) continue;
-      const cs = getComputedStyle(el);
-      const fill = cs.webkitTextFillColor || cs.getPropertyValue('-webkit-text-fill-color');
-      if (!transparent(cs.color) && !transparent(fill)) continue;
-      const gradient = !!cs.backgroundImage && cs.backgroundImage.includes('gradient');
-      const strokeW = parseFloat(cs.getPropertyValue('-webkit-text-stroke-width')) || 0;
-      const strokeC = cs.getPropertyValue('-webkit-text-stroke-color');
-      const stroke = strokeW > 0 && !transparent(strokeC) ? strokeC : '';
-      if (!gradient && !stroke) continue;
-      const parent = el.parentElement ? getComputedStyle(el.parentElement).color : '';
-      const color = opaque(
-        stroke || firstColor(cs.backgroundImage) || (transparent(parent) ? '' : parent) || '#ffffff',
-      );
-      el.dataset.ferroxGrad = '1';
-      if (gradient) {
-        el.style.setProperty('background-image', 'none', 'important');
-        el.style.setProperty('background-color', 'transparent', 'important');
-      }
-      el.style.setProperty('color', color, 'important');
-      el.style.setProperty('-webkit-text-fill-color', color, 'important');
-      el.style.setProperty('-webkit-text-stroke-width', '0', 'important');
+  const fixEl = (el) => {
+    if (el.dataset.ferroxGrad) return;
+    let hasText = false;
+    for (const n of el.childNodes) if (n.nodeType === 3 && n.data.trim()) { hasText = true; break; }
+    if (!hasText) return;
+    const cs = getComputedStyle(el);
+    const fill = cs.webkitTextFillColor || cs.getPropertyValue('-webkit-text-fill-color');
+    if (!transparent(cs.color) && !transparent(fill)) return;
+    const gradient = !!cs.backgroundImage && cs.backgroundImage.includes('gradient');
+    const strokeW = parseFloat(cs.getPropertyValue('-webkit-text-stroke-width')) || 0;
+    const strokeC = cs.getPropertyValue('-webkit-text-stroke-color');
+    const stroke = strokeW > 0 && !transparent(strokeC) ? strokeC : '';
+    if (!gradient && !stroke) return;
+    const parent = el.parentElement ? getComputedStyle(el.parentElement).color : '';
+    const color = opaque(
+      stroke || firstColor(cs.backgroundImage) || (transparent(parent) ? '' : parent) || '#ffffff',
+    );
+    el.dataset.ferroxGrad = '1';
+    if (gradient) {
+      el.style.setProperty('background-image', 'none', 'important');
+      el.style.setProperty('background-color', 'transparent', 'important');
+    }
+    el.style.setProperty('color', color, 'important');
+    el.style.setProperty('-webkit-text-fill-color', color, 'important');
+    el.style.setProperty('-webkit-text-stroke-width', '0', 'important');
+  };
+  // Výkon: celá stránka se projde jen při načtení; potom jen nově přidané prvky
+  // (dřív se při každé změně stránky znovu počítaly styly až 4000 prvků).
+  const BUDGET = 4000;
+  const fixTree = (root, budget) => {
+    if (root.nodeType !== 1) return budget;
+    fixEl(root);
+    budget--;
+    const all = root.getElementsByTagName('*');
+    for (let i = 0; i < all.length && budget > 0; i++, budget--) fixEl(all[i]);
+    return budget;
+  };
+  let added = [];
+  let full = false;
+  let pending = false;
+  const run = () => {
+    pending = false;
+    if (full) {
+      full = false;
+      added = [];
+      if (document.body) fixTree(document.body, BUDGET);
+      return;
+    }
+    const list = added;
+    added = [];
+    let budget = BUDGET;
+    for (const el of list) {
+      if (budget <= 0) break;
+      if (el.isConnected) budget = fixTree(el, budget);
     }
   };
-  let pending = false;
-  const schedule = () => {
+  const schedule = (all) => {
+    if (all === true) full = true;
     if (pending) return;
     pending = true;
-    setTimeout(() => { pending = false; fix(); }, 400);
+    setTimeout(run, 400);
   };
   const go = () => {
-    fix();
-    new MutationObserver(schedule).observe(document.documentElement, { childList: true, subtree: true });
+    schedule(true);
+    new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        for (const n of m.addedNodes) {
+          if (n.nodeType !== 1) continue;
+          if (added.length < 300) added.push(n);
+          else full = true;
+        }
+      }
+      if (added.length || full) schedule();
+    }).observe(document.documentElement, { childList: true, subtree: true });
   };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', go, { once: true });
   else go();
-  addEventListener('load', schedule);
+  addEventListener('load', () => schedule(true));
 })();
 
 (() => {
@@ -142,7 +177,7 @@
         if (v && isFinite(v.duration) && v.duration > 0) { v.muted = true; v.currentTime = v.duration; }
         document.querySelectorAll('.ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-skip-ad-button')
           .forEach((b) => b.click());
-      }, 250);
+      }, 500);
     }
   };
 
