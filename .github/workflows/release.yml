@@ -215,7 +215,14 @@ jobs:
             gh release upload "$TAG" $FILES -R "$REPO" --clobber
             gh release edit "$TAG" -R "$REPO" --notes-file notes.md
           else
-            # „Latest“ určí GitHub sám podle nejvyšší verze (starší build nepřebije novější)
-            gh release create "$TAG" $FILES -R "$REPO" --title "Ferrox $VERSION" --notes-file notes.md
+            gh release create "$TAG" $FILES -R "$REPO" --title "Ferrox $VERSION" --notes-file notes.md --latest=false
+          fi
+          # „Latest“ (podle něj se řídí aktualizace ve Ferroxu) jen pro nejvyšší verzi – když běží
+          # víc buildů naráz a starší doběhne později, nesmí novější verzi přebít
+          HIGHEST=$(gh release list -R "$REPO" --limit 200 --json tagName --jq '.[].tagName' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)
+          if [ "$HIGHEST" = "$TAG" ]; then
+            gh release edit "$TAG" -R "$REPO" --latest
+          else
+            echo "Nejvyšší verze je $HIGHEST – $TAG se jako nejnovější neoznačí"
           fi
           echo "Vydáno: https://github.com/$REPO/releases/tag/$TAG"
