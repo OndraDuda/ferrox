@@ -82,6 +82,10 @@
   .row .fav img { width: 18px; height: 18px; }
   .row .main { flex: 1; min-width: 0; }
   .row .t { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .keys { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 2px 18px; }
+  .keys div { display: flex; justify-content: space-between; gap: 12px; padding: 7px 4px; border-bottom: 1px solid rgba(255,255,255,.05); font-size: 13.5px; }
+  .keys kbd { font: 600 12px/1 ui-monospace, SFMono-Regular, Consolas, monospace; padding: 4px 7px; border-radius: 6px;
+    background: rgba(255,255,255,.07); border: 1px solid rgba(255,255,255,.1); color: #fff; white-space: nowrap; }
   .row .u { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--dim); font-size: 12.5px; }
   .row a { text-decoration: none; }
   .row .acts { display: flex; gap: 4px; opacity: 0; }
@@ -473,6 +477,12 @@
     if (!DATA.servoAvailable) engineCard.append(el('div', { class: 'small', style: 'color:var(--bad);margin-top:8px' }, 'Servo se na tomto počítači nepodařilo spustit (chybí OpenGL) – vše jede přes systémový engine.'));
     $app.append(engineCard);
 
+    $app.append(el('div', { class: 'card' }, el('h2', {}, 'Při spuštění'),
+      el('div', { class: 'opt' },
+        el('div', { class: 'main' }, el('div', {}, 'Pokračovat tam, kde jsem skončil'),
+          el('div', { class: 'muted small' }, 'Po spuštění Ferroxu se znovu otevřou karty z minula – i po pádu nebo vypnutí počítače. Anonymní okna se nikdy neukládají.')),
+        sw(!!DATA.restoreTabs, (on) => api('set_restore_tabs', { on })))));
+
     $app.append(el('div', { class: 'card' }, el('h2', {}, 'Vzhled webů'),
       el('div', { class: 'opt' },
         el('div', { class: 'main' }, el('div', {}, 'Tmavý režim webů'),
@@ -566,6 +576,21 @@
       notes.append(box);
     }
     $app.append(el('div', { class: 'card' }, el('h2', {}, 'Co je nového'), notes));
+
+    // ---------- Klávesové zkratky
+    const mac = /Mac/.test(navigator.platform || navigator.userAgent);
+    const C = mac ? '⌘' : 'Ctrl';
+    const KEYS = [
+      ['Nová karta', C + '+T'], ['Zavřít kartu', C + '+W'], ['Znovu otevřít zavřenou kartu', C + '+Shift+T'],
+      ['Nové anonymní okno', C + '+Shift+N'], ['Další / předchozí karta', C + '+Tab / ' + C + '+Shift+Tab'],
+      ['Karta podle pořadí', C + '+1 … 9 (i ' + C + '+ě, š, č…)'], ['Najít na stránce', C + '+F'],
+      ['Další / předchozí výsledek', 'Enter / Shift+Enter, F3'], ['Adresní řádek', C + '+L'],
+      ['Obnovit stránku', 'F5 / ' + C + '+R'], ['Záložka', C + '+D'], ['Historie', C + '+H'], ['Stažené', C + '+J'],
+      ['Přiblížit / oddálit / 100 %', C + '+ + / − / 0'], ['Zpět / vpřed', 'Alt+← / Alt+→'],
+      ['Celá obrazovka', 'F11'], ['Nástroje pro vývojáře', 'F12'],
+    ];
+    $app.append(el('div', { class: 'card' }, el('h2', {}, 'Klávesové zkratky'),
+      el('div', { class: 'keys' }, ...KEYS.map(([what, key]) => el('div', {}, el('span', {}, what), el('kbd', {}, key))))));
 
     $app.append(el('div', { class: 'card' }, el('h2', {}, 'O aplikaci'),
       el('div', { class: 'muted small', html: `Ferrox ${DATA.version} · engine <b>Servo</b> (Rust, MPL 2.0) · štíty <b>adblock-rust</b> (Brave)<br>Data: <code></code>` }),

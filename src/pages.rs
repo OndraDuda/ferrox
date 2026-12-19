@@ -252,6 +252,7 @@ fn page_data(page: &str, data: &Data, total_blocked: u64) -> serde_json::Value {
                 "dataDir": crate::shields::data_dir().display().to_string(),
                 "autoUpdate": s.auto_update,
                 "webTheme": s.web_theme,
+                "restoreTabs": s.restore_tabs,
                 "update": crate::updater::status(),
                 "updateHistory": crate::updater::history().into_iter().rev().take(30).collect::<Vec<_>>(),
                 "changelog": crate::updater::changelog().into_iter().take(12).collect::<Vec<_>>(),

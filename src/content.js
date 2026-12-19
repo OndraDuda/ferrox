@@ -305,6 +305,224 @@
   }, 4000));
 })();
 
+// ---------- Najít na stránce (Ctrl+F) – stejně v Servu i v systémovém enginu ----------
+// Lišta v uzavřeném shadow DOM (styly webu na ni nedosáhnou). Hledá bez ohledu na velikost
+// písmen i diakritiku („skola“ najde „škola“), přes hranice tučného/odkazového textu.
+// Zvýraznění: CSS Custom Highlight API; kde chybí (Servo), aspoň výběr aktuálního výsledku.
+(() => {
+  if (window.__ferroxFindInit || window.top !== window) return;
+  window.__ferroxFindInit = true;
+
+  const MAX_HITS = 1000;
+  const MAX_CHARS = 3000000;
+  const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'TEXTAREA', 'SELECT', 'OPTION', 'SVG', 'HEAD', 'TITLE']);
+  const hasHL = typeof Highlight === 'function' && typeof CSS !== 'undefined' && CSS.highlights;
+
+  // znak → bez diakritiky a malými písmeny (může dát víc znaků, např. „ß“)
+  const fold = (c) => c.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+
+  let host = null, root = null, input = null, count = null;
+  let hits = [], cur = -1, query = '', styled = false, timer = 0;
+
+  const ensureStyle = () => {
+    if (styled || !hasHL) return;
+    styled = true;
+    const css = '::highlight(ferrox-find){background-color:#ffe066;color:#111}' +
+      '::highlight(ferrox-find-cur){background-color:#ff8a3d;color:#111}';
+    try {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(css);
+      document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+    } catch (_) {
+      const st = document.createElement('style');
+      st.textContent = css;
+      (document.head || document.documentElement).appendChild(st);
+    }
+  };
+
+  const visible = new WeakMap();
+  const isVisible = (el) => {
+    if (visible.has(el)) return visible.get(el);
+    let v = true;
+    try {
+      if (typeof el.checkVisibility === 'function') v = el.checkVisibility({ visibilityProperty: true });
+      else { const cs = getComputedStyle(el); v = cs.display !== 'none' && cs.visibility !== 'hidden'; }
+      // `display: contents` nemá vlastní box → rozhoduje rodič
+      if (!v && el.parentElement && getComputedStyle(el).display === 'contents') v = isVisible(el.parentElement);
+    } catch (_) {}
+    visible.set(el, v);
+    return v;
+  };
+
+  // celý viditelný text stránky jako jeden „složený“ řetězec + mapa zpět na (uzel, posun)
+  const collect = () => {
+    const nodes = [], starts = [], map = [];
+    let text = '';
+    const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT, {
+      acceptNode(n) {
+        const p = n.parentElement;
+        if (!p || !n.data.trim()) return NodeFilter.FILTER_REJECT;
+        for (let e = p; e; e = e.parentElement) {
+          if (e === host) return NodeFilter.FILTER_REJECT;
+          if (SKIP.has(e.tagName.toUpperCase())) return NodeFilter.FILTER_REJECT;
+        }
+        return isVisible(p) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+      },
+    });
+    for (let n = walker.nextNode(); n && text.length < MAX_CHARS; n = walker.nextNode()) {
+      const ni = nodes.length;
+      nodes.push(n);
+      starts.push(map.length);
+      const d = n.data;
+      for (let i = 0; i < d.length; i++) {
+        const f = fold(d[i]);
+        for (let j = 0; j < f.length; j++) map.push(ni, i);
+        text += f;
+      }
+    }
+    return { nodes, map, text };
+  };
+
+  // (Range.getBoundingClientRect nemusí být všude – pak rodičovský prvek)
+  const rectBottom = (r) => {
+    try { if (typeof r.getBoundingClientRect === 'function') return r.getBoundingClientRect().bottom; } catch (_) {}
+    const el = r.startContainer.parentElement;
+    return el ? el.getBoundingClientRect().bottom : 0;
+  };
+
+  const clearMarks = () => {
+    if (hasHL) { CSS.highlights.delete('ferrox-find'); CSS.highlights.delete('ferrox-find-cur'); }
+  };
+
+  const search = (q) => {
+    query = q;
+    hits = []; cur = -1;
+    clearMarks();
+    const needle = Array.from(q).map(fold).join('');
+    if (!needle.trim()) { render(); return; }
+    const { nodes, map, text } = collect();
+    let from = 0;
+    while (hits.length < MAX_HITS) {
+      const at = text.indexOf(needle, from);
+      if (at < 0) break;
+      const end = at + needle.length - 1;
+      try {
+        const r = document.createRange();
+        r.setStart(nodes[map[at * 2]], map[at * 2 + 1]);
+        r.setEnd(nodes[map[end * 2]], map[end * 2 + 1] + 1);
+        hits.push(r);
+      } catch (_) {}
+      from = at + Math.max(1, needle.length);
+    }
+    if (hasHL && hits.length) { ensureStyle(); CSS.highlights.set('ferrox-find', new Highlight(...hits)); }
+    // první výsledek pod aktuálním místem na stránce (jako v Chrome)
+    if (hits.length) {
+      cur = hits.findIndex((r) => rectBottom(r) >= 0);
+      if (cur < 0) cur = 0;
+      show();
+    }
+    render();
+  };
+
+  const show = () => {
+    const r = hits[cur];
+    if (!r) return;
+    if (hasHL) CSS.highlights.set('ferrox-find-cur', new Highlight(r));
+    else {
+      try { const s = getSelection(); s.removeAllRanges(); s.addRange(r); } catch (_) {}
+    }
+    const el = r.startContainer.parentElement;
+    try { el && el.scrollIntoView({ block: 'center', inline: 'nearest' }); } catch (_) { el && el.scrollIntoView(); }
+  };
+
+  const step = (dir) => {
+    if (!input) return;
+    // stránka se mezitím změnila (nový obsah, odstraněné uzly) → hledat znovu
+    if (input.value !== query || hits.some((r) => !r.startContainer.isConnected)) { search(input.value); return; }
+    if (!hits.length) return;
+    cur = (cur + dir + hits.length) % hits.length;
+    show();
+    render();
+  };
+
+  const render = () => {
+    if (!count) return;
+    const empty = !input.value.trim();
+    count.textContent = empty ? '' : hits.length ? `${cur + 1}/${hits.length}${hits.length >= MAX_HITS ? '+' : ''}` : '0/0';
+    root.querySelector('.box').classList.toggle('none', !empty && !hits.length);
+  };
+
+  const build = () => {
+    host = document.createElement('ferrox-find');
+    host.style.cssText = 'all:initial;position:fixed;top:10px;right:18px;z-index:2147483647;';
+    root = host.attachShadow({ mode: 'closed' });
+    root.innerHTML = `<style>
+      .box{display:flex;align-items:center;gap:4px;padding:6px 6px 6px 12px;border-radius:12px;
+        background:#1b1e25;border:1px solid #333845;box-shadow:0 10px 30px rgba(0,0,0,.45);
+        font:13px/1.2 system-ui,-apple-system,"Segoe UI",sans-serif;color:#e8eaf0;}
+      input{all:unset;width:200px;font:inherit;color:inherit;caret-color:#ff8a3d;}
+      input::placeholder{color:#7c8294;}
+      .n{min-width:44px;text-align:right;color:#9aa0b0;font-variant-numeric:tabular-nums;padding-right:4px;}
+      .none input{color:#ff6b6b;}
+      button{all:unset;width:26px;height:26px;border-radius:8px;display:grid;place-items:center;cursor:pointer;color:#c9cdd8;}
+      button:hover{background:#2a2e38;color:#fff;}
+      svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;}
+      .sep{width:1px;height:18px;background:#333845;margin:0 2px;}
+    </style>
+    <div class="box">
+      <input placeholder="Najít na stránce" spellcheck="false" autocomplete="off">
+      <span class="n"></span><span class="sep"></span>
+      <button class="prev" title="Předchozí (Shift+Enter)"><svg viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></svg></button>
+      <button class="next" title="Další (Enter)"><svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></button>
+      <button class="close" title="Zavřít (Esc)"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    </div>`;
+    input = root.querySelector('input');
+    count = root.querySelector('.n');
+    input.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(() => search(input.value), 120); });
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); clearTimeout(timer); step(e.shiftKey ? -1 : 1); }
+      else if (e.key === 'Escape') { e.preventDefault(); close(); }
+      else if (e.key === 'F3') { e.preventDefault(); step(e.shiftKey ? -1 : 1); }
+      else return;
+      e.stopPropagation();
+    });
+    // klávesy z lišty nepouštět do stránky (weby se zkratkami na písmena)
+    for (const t of ['keydown', 'keyup', 'keypress']) host.addEventListener(t, (e) => e.stopPropagation());
+    root.querySelector('.prev').onclick = () => step(-1);
+    root.querySelector('.next').onclick = () => step(1);
+    root.querySelector('.close').onclick = () => close();
+  };
+
+  const open = () => {
+    if (!host) build();
+    if (!host.isConnected) document.documentElement.appendChild(host);
+    const sel = String(getSelection() || '').trim();
+    if (sel && sel.length < 200 && !sel.includes('\n')) input.value = sel;
+    input.focus();
+    input.select();
+    if (input.value && input.value !== query) search(input.value);
+    render();
+  };
+
+  const close = () => {
+    clearTimeout(timer);
+    clearMarks();
+    // výsledek zůstane vybraný (jako v Chrome) – Esc pak funguje i pro stránku
+    const r = hits[cur];
+    hits = []; cur = -1; query = '';
+    if (host) host.remove();
+    if (r && hasHL) { try { const s = getSelection(); s.removeAllRanges(); s.addRange(r); } catch (_) {} }
+  };
+
+  const api = Object.freeze({
+    open,
+    close,
+    next: () => (host && host.isConnected ? step(1) : open()),
+    prev: () => (host && host.isConnected ? step(-1) : open()),
+  });
+  try { Object.defineProperty(window, '__ferroxFind', { value: api, writable: false, configurable: false, enumerable: false }); } catch (_) {}
+})();
+
 (() => {
   if (window.__ferrox) return;
   window.__ferrox = true;
@@ -337,6 +555,14 @@
     const mod = e.ctrlKey || e.metaKey;   // Ctrl na Windows/Linuxu, Cmd na Macu
     // Ctrl+1…9 (na české klávesnici i Ctrl+ě…í) = karta podle pořadí
     const tabn = k.length !== 1 ? 0 : '123456789'.includes(k) ? +k : 'ěščřžýáí'.indexOf(k) >= 0 ? 'ěščřžýáí'.indexOf(k) + 2 : 0;
+    // Ctrl+F / F3 – hledání na stránce (lišta je přímo ve stránce, viz výše)
+    if (window.__ferroxFind && ((mod && !e.altKey && !e.shiftKey && e.code === 'KeyF') || (!mod && !e.altKey && k === 'f3'))) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (k === 'f3') (e.shiftKey ? window.__ferroxFind.prev : window.__ferroxFind.next)();
+      else window.__ferroxFind.open();
+      return;
+    }
     if (mod && !e.altKey && e.shiftKey && e.code === 'KeyT') combo = 'reopentab';
     else if (mod && !e.altKey && e.shiftKey && e.code === 'KeyN') combo = 'private';
     else if (mod && !e.altKey && tabn >= 1) combo = 'tab' + tabn;

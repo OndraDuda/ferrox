@@ -752,12 +752,14 @@
       else if (k === 'd') c = 'bookmark';
       else if (k === 'h') c = 'history';
       else if (k === 'j') c = 'downloads';
+      else if (k === 'f') c = 'find';
       else if (k === 'tab') c = e.shiftKey ? 'prevtab' : 'nexttab';
     } else if (e.altKey && !mod) {
       if (k === 'arrowleft') c = 'back';
       else if (k === 'arrowright') c = 'forward';
       else if (k === 'home') c = 'home';
     } else if (k === 'f5') c = 'reload';
+    else if (k === 'f3') c = e.shiftKey ? 'findprev' : 'findnext';
     else if (k === 'f11') c = 'fullscreen';
     else if (k === 'f12') c = 'devtools';
     if (c) { e.preventDefault(); send('key', { k: c }); }

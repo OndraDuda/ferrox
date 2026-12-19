@@ -196,6 +196,12 @@ struct Browser {
     scroll_at: (f32, f32),
     scroll_tick: Instant,
     scroll_tab: u32,
+    /// obnovení karet: naposledy uložený seznam kart a kdy se kontroloval
+    session_saved: (Vec<String>, usize),
+    session_check: Instant,
+    /// karty k obnovení, než budou připravená pravidla adblocku (Linux/macOS)
+    pending_restore: Vec<String>,
+    pending_restore_active: usize,
     /// dorovnání rozvržení chvíli po změně velikosti okna (animace maximalizace / celé obrazovky
     /// mohou poslat poslední velikost dřív, než okno doopravdy doběhne)
     relayout_at: Vec<Instant>,
@@ -645,6 +651,10 @@ impl Browser {
                 self.closed.remove(0);
             }
         }
+        if self.tabs.len() == 1 {
+            // poslední karta → okno se zavře; ať se obnoví to, co bylo otevřené
+            self.save_settings();
+        }
         self.tabs.remove(idx); // drop WebView = zavření
         self.shields.remove_tab(id);
         #[cfg(not(windows))]
@@ -791,11 +801,78 @@ impl Browser {
 
     /// Uloží nastavení (stav štítů se drží v `Shields`, zbytek ve `store`).
     fn save_settings(&self) {
+        let session = self.session_snapshot();
         let mut d = lock(&self.store);
+        // (po zavření poslední karty zůstane seznam z doby před zavřením)
+        if !session.0.is_empty() {
+            d.settings.last_active = session.1;
+            d.settings.last_tabs = session.0;
+        }
         d.settings.shields_disabled = self.shields.disabled_hosts.borrow().iter().cloned().collect();
         d.settings.total_blocked = self.total_blocked.load(Ordering::Relaxed);
         d.settings.blocked_domains = self.shields.domains.borrow().clone();
         d.save_settings();
+    }
+
+    /// Karty pro obnovení po spuštění: adresy v pořadí + pořadí aktivní karty.
+    fn session_snapshot(&self) -> (Vec<String>, usize) {
+        let mut urls = Vec::new();
+        let mut active = 0;
+        for t in &self.tabs {
+            if t.url.is_empty() {
+                continue;
+            }
+            if t.id == self.active {
+                active = urls.len();
+            }
+            urls.push(t.url.clone());
+        }
+        (urls, active)
+    }
+
+    /// Průběžné ukládání otevřených karet (každých pár sekund, jen když se něco změnilo).
+    fn autosave_session(&mut self) {
+        if store::is_private() || self.session_check.elapsed() < Duration::from_secs(4) {
+            return;
+        }
+        self.session_check = Instant::now();
+        // (při zavření okna se karty uloží vždy; průběžně jen se zapnutým obnovením)
+        if !lock(&self.store).settings.restore_tabs {
+            return;
+        }
+        let snap = self.session_snapshot();
+        if snap.0.is_empty() || snap == self.session_saved {
+            return;
+        }
+        self.session_saved = snap;
+        self.save_settings();
+    }
+
+    /// Otevře karty z minula (Nastavení → Při spuštění). Vrací false, když nebylo co obnovit.
+    fn restore_session(&mut self, urls: Vec<String>, active: usize) -> bool {
+        if urls.is_empty() {
+            return false;
+        }
+        let mut ids = Vec::new();
+        for url in urls.iter().take(30) {
+            self.new_tab(url, false);
+            if let Some(t) = self.tabs.last() {
+                ids.push(t.id);
+            }
+        }
+        match ids.get(active).or(ids.last()) {
+            Some(&id) => {
+                self.switch_tab(id);
+                true
+            }
+            None => {
+                // nic se nepodařilo otevřít → aspoň nová karta, ať okno není prázdné
+                if self.tabs.is_empty() {
+                    self.new_tab("ferrox://newtab", true);
+                }
+                false
+            }
+        }
     }
 
     // ------------------------------------------------------------ akce
@@ -989,6 +1066,19 @@ impl Browser {
             "prevtab" => self.cycle_tab(-1),
             "reopentab" => self.reopen_closed_tab(),
             "private" => self.open_private_window(),
+            // hledání na stránce – lišta žije ve stránce (content.js), tady ji jen otevřeme
+            "find" | "findnext" | "findprev" => {
+                let f = match cmd {
+                    "find" => "open",
+                    "findnext" => "next",
+                    _ => "prev",
+                };
+                self.focus_content();
+                if let Some(Tab { view: View::System(wv), .. }) = self.active_tab() {
+                    let _ = wv.focus();
+                }
+                self.eval_in_tab(self.active, &format!("window.__ferroxFind && window.__ferroxFind.{f}()"));
+            }
             c if c.len() == 4 && c.starts_with("tab") && c.as_bytes()[3].is_ascii_digit() => {
                 self.select_tab_number((c.as_bytes()[3] - b'0') as usize)
             }
@@ -1510,6 +1600,10 @@ impl Browser {
             // ---- Nastavení → Aktualizace
             "set_auto_update" | "check_update" | "install_update" if store::is_private() => {
                 self.toast("Aktualizace se řeší v běžném okně Ferroxu");
+            }
+            "set_restore_tabs" => {
+                lock(&self.store).settings.restore_tabs = msg["on"].as_bool().unwrap_or(false);
+                self.save_settings();
             }
             "set_auto_update" => {
                 let on = msg["on"].as_bool().unwrap_or(true);
@@ -2331,7 +2425,15 @@ impl Browser {
             }
 
             UserEvent::BlockerReady => {
-                if let Some(url) = self.pending_start.take() {
+                let restore = std::mem::take(&mut self.pending_restore);
+                let start = self.pending_start.take();
+                if !restore.is_empty() {
+                    self.restore_session(restore, self.pending_restore_active);
+                    // odkaz otevřený z jiné aplikace mezitím (macOS) → navíc
+                    if let Some(url) = start.filter(|u| !is_newtab(u)) {
+                        self.new_tab(&url, true);
+                    }
+                } else if let Some(url) = start {
                     self.new_tab(&url, true);
                 }
             }
@@ -2458,22 +2560,8 @@ fn private_web_dir() -> PathBuf {
     shields::data_dir().join(format!("anonymni-{}", std::process::id()))
 }
 
-/// Zámek běžícího anonymního okna (Windows): soubor otevřený bez sdílení – dokud okno běží,
-/// jiný proces ho neotevře, takže úklid pozná, že složku nesmí mazat.
-#[cfg(windows)]
-fn hold_private_lock() -> Option<std::fs::File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .share_mode(0)
-        .open(private_web_dir().with_extension("lock"))
-        .ok()
-}
-
-/// Uklidí složky po zavřených (nebo spadlých) anonymních oknech – Windows je při zavření okna
-/// ještě drží procesy WebView2. Složku běžícího okna nikdy nemaže.
+/// Uklidí složky po anonymních oknech: Linux – po spadlých oknech; Windows – složky z verze 0.5.0
+/// (od 0.5.3 jede anonymní okno ve sdílené složce v režimu InPrivate). Složku běžícího okna nemaže.
 fn clean_private_dirs() {
     #[cfg(target_os = "linux")]
     {
@@ -2547,6 +2635,7 @@ fn shortcut(ev: &tao::event::KeyEvent, mods: ModifiersState) -> Option<&'static 
         (_, true, false) if ch == "d" => "bookmark",
         (_, true, false) if ch == "h" => "history",
         (_, true, false) if ch == "j" => "downloads",
+        (_, true, false) if ch == "f" => "find",
         (_, true, false) if ch == "+" || ch == "=" => "zoomin",
         (_, true, false) if ch == "-" => "zoomout",
         (_, true, false) if ch == "0" => "zoomreset",
@@ -2559,6 +2648,9 @@ fn shortcut(ev: &tao::event::KeyEvent, mods: ModifiersState) -> Option<&'static 
         (Key::ArrowRight, false, true) => "forward",
         (Key::Home, false, true) => "home",
         (Key::F5, false, false) => "reload",
+        (Key::F3, false, false) => {
+            if mods.shift_key() { "findprev" } else { "findnext" }
+        }
         (Key::F11, false, false) => "fullscreen",
         (Key::F12, false, false) => "devtools",
         (Key::BrowserBack, _, _) => "back",
@@ -2977,9 +3069,6 @@ fn main() -> wry::Result<()> {
     if private {
         store::set_private();
     }
-    // (proměnná žije do konce běhu – `event_loop.run` se nevrací)
-    #[cfg(windows)]
-    let _private_lock = if private { hold_private_lock() } else { None };
     clean_private_dirs();
 
     let data = store::load();
@@ -3052,7 +3141,11 @@ fn main() -> wry::Result<()> {
     // --- horní lišta
     let scale = window.scale_factor();
     let size = window.inner_size().to_logical::<f64>(scale);
-    let web_dir = if private { private_web_dir() } else { shields::data_dir().join("WebView2") };
+    // Windows: anonymní okno používá stejnou složku WebView2 jako běžné okno, karty ale běží
+    // v režimu InPrivate (jako v Edge) – data se neukládají a nemusí se zakládat nový profil,
+    // takže okno naskočí skoro hned (prohlížečový proces WebView2 už běží z běžného okna).
+    // Linux: vlastní dočasná složka (incognito by dal každé kartě zvlášť cookies).
+    let web_dir = if private && !cfg!(windows) { private_web_dir() } else { shields::data_dir().join("WebView2") };
     let mut web_context = WebContext::new(Some(web_dir));
     let p_ui = proxy.clone();
     let p_ui_nav = proxy.clone();
@@ -3195,6 +3288,10 @@ fn main() -> wry::Result<()> {
         closed: Vec::new(),
         last_private: None,
         relayout_at: Vec::new(),
+        session_saved: (Vec::new(), 0),
+        session_check: Instant::now(),
+        pending_restore: Vec::new(),
+        pending_restore_active: 0,
         scroll_rem: (0.0, 0.0),
         scroll_at: (0.0, 0.0),
         scroll_tick: Instant::now(),
@@ -3226,9 +3323,28 @@ fn main() -> wry::Result<()> {
     });
     // první rozvržení (okraj okna bez rámu, plocha Serva)
     browser.layout();
+    // Nastavení → Při spuštění: karty z minula (ne v anonymním okně, ne když přišel odkaz)
+    let restore = {
+        let d = lock(&browser.store);
+        if start.is_none() && !private && d.settings.restore_tabs {
+            (d.settings.last_tabs.clone(), d.settings.last_active)
+        } else {
+            (Vec::new(), 0)
+        }
+    };
+    browser.session_saved = restore.clone();
     let start = start.unwrap_or_else(|| "ferrox://newtab".to_string());
-    // systémový engine na Linuxu/macOS čeká na pravidla adblocku; Servo blokuje samo
-    if cfg!(windows) || browser.route(&start) == EngineKind::Servo {
+    if !restore.0.is_empty() {
+        if cfg!(windows) {
+            browser.restore_session(restore.0, restore.1);
+        } else {
+            // systémový engine na Linuxu/macOS čeká na pravidla adblocku (BlockerReady)
+            browser.pending_restore = restore.0;
+            browser.pending_restore_active = restore.1;
+            browser.pending_start = Some(start);
+        }
+    } else if cfg!(windows) || browser.route(&start) == EngineKind::Servo {
+        // systémový engine na Linuxu/macOS čeká na pravidla adblocku; Servo blokuje samo
         browser.new_tab(&start, true);
     } else {
         browser.pending_start = Some(start);
@@ -3332,6 +3448,7 @@ fn main() -> wry::Result<()> {
             }
             Event::UserEvent(ev) => keep = browser.handle(ev),
             Event::MainEventsCleared => {
+                browser.autosave_session();
                 // dorovnání rozvržení po změně velikosti okna
                 if browser.relayout_at.first().is_some_and(|t| Instant::now() >= *t) {
                     let now = Instant::now();
@@ -3375,7 +3492,9 @@ fn main() -> wry::Result<()> {
             if store::is_private() {
                 // zavřít stránky (uvolní složku) a smazat data anonymního okna
                 browser.tabs.clear();
-                let _ = std::fs::remove_dir_all(private_web_dir());
+                if !cfg!(windows) {
+                    let _ = std::fs::remove_dir_all(private_web_dir());
+                }
             }
             *control_flow = ControlFlow::Exit;
             return;

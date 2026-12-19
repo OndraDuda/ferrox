@@ -101,6 +101,15 @@ pub struct Settings {
     /// Vzhled webů (`prefers-color-scheme`): "dark" nebo "light".
     #[serde(default = "default_web_theme")]
     pub web_theme: String,
+    /// Při spuštění znovu otevřít karty z minula.
+    #[serde(default)]
+    pub restore_tabs: bool,
+    /// Karty z posledního běhu (adresy v pořadí) a pořadí aktivní karty – ukládá se průběžně,
+    /// takže přežije i pád nebo vypnutí počítače.
+    #[serde(default)]
+    pub last_tabs: Vec<String>,
+    #[serde(default)]
+    pub last_active: usize,
 }
 
 fn default_web_theme() -> String {
@@ -126,6 +135,9 @@ impl Default for Settings {
             auto_update: true,
             web_theme: default_web_theme(),
             cookie_banners: false,
+            restore_tabs: false,
+            last_tabs: Vec::new(),
+            last_active: 0,
         }
     }
 }
