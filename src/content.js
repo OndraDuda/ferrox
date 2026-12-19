@@ -188,6 +188,473 @@
   if (document.body) watchBody(); else document.addEventListener('DOMContentLoaded', watchBody, { once: true });
 })();
 
+// Servo: container queries na vnitřních prvcích (Google: blok „Přehled od AI“ s panelem zdrojů
+// vpravo, karty výsledků…). Šířku kontejnerů změříme sami, vyhodnotíme podmínky a splněné bloky
+// označíme atributem `data-fxcq` na kontejneru; jejich pravidla přidáme omezená na potomky
+// kontejneru – stejně jako to dělají container queries. Kontejnery na <body>/<html> řeší modul výše.
+(() => {
+  if (!window.__ferroxQ || window.__ferroxCQX) return;
+  window.__ferroxCQX = true;
+  const doneStyles = new WeakSet();
+  const blocks = []; // { id, name, cond }
+  const containers = new Map(); // selektor → { names: [], query: bool }
+  let sheet = null;
+
+  const splitTop = (s, sep) => {
+    const out = []; let depth = 0, cur = '';
+    for (const ch of s) {
+      if (ch === '(' || ch === '[') depth++;
+      else if (ch === ')' || ch === ']') depth--;
+      if (ch === sep && depth === 0) { out.push(cur); cur = ''; } else cur += ch;
+    }
+    out.push(cur);
+    return out.map((x) => x.trim()).filter(Boolean);
+  };
+  // bloky na nejvyšší úrovni: [hlavička, tělo]
+  const topBlocks = (css) => {
+    const out = []; let depth = 0, start = 0, head = '';
+    for (let i = 0; i < css.length; i++) {
+      const ch = css[i];
+      if (ch === '{') { if (depth === 0) { head = css.slice(start, i).trim(); start = i + 1; } depth++; }
+      else if (ch === '}') { if (--depth === 0) { out.push([head, css.slice(start, i)]); start = i + 1; } if (depth < 0) depth = 0; }
+      else if (ch === ';' && depth === 0) start = i + 1;
+    }
+    return out;
+  };
+
+  // deklarace kontejnerů v CSS (`.x{container:jméno/inline-size}`, `container-type: inline-size` …)
+  const scanContainers = (css) => {
+    for (const [sel, body] of topBlocks(css)) {
+      if (sel.startsWith('@') || !/container/.test(body)) continue;
+      let names = [], query = false, hit = false;
+      for (const d of splitTop(body, ';')) {
+        const k = d.indexOf(':');
+        if (k < 0) continue;
+        const prop = d.slice(0, k).trim().toLowerCase(), val = d.slice(k + 1).replace(/!important/, '').trim();
+        if (prop === 'container') {
+          hit = true;
+          const [n, t] = val.split('/').map((x) => x.trim());
+          if (n && n !== 'none') names = n.split(/\s+/);
+          query = !!t && /size/.test(t);
+        } else if (prop === 'container-name') { hit = true; if (val !== 'none') names = val.split(/\s+/); }
+        else if (prop === 'container-type') { hit = true; query = /size/.test(val); }
+      }
+      if (!hit) continue;
+      const prev = containers.get(sel) || { names: [], query: false };
+      containers.set(sel, { names: names.length ? names : prev.names, query: query || prev.query });
+    }
+  };
+
+  // podmínka → funkce(šířka, výška, velikost písma)
+  const compile = (cond) => {
+    const parts = splitTop(cond.replace(/\s+and\s+/g, '\u0001').replace(/\s+or\s+/g, '\u0002'), '\u0002')
+      .map((p) => splitTop(p, '\u0001'));
+    const len = (v, fs) => {
+      const m = String(v).trim().match(/^(-?[\d.]+)(px|em|rem)?$/);
+      if (!m) return NaN;
+      const n = parseFloat(m[1]);
+      return m[2] === 'em' ? n * fs : m[2] === 'rem' ? n * 16 : n;
+    };
+    const feature = (f) => {
+      let neg = false;
+      f = f.trim();
+      if (f.startsWith('not ')) { neg = true; f = f.slice(4).trim(); }
+      const m = f.match(/^\((.*)\)$/);
+      if (!m) return null;
+      const inner = m[1].trim();
+      const dim = (n) => (/height|block/.test(n) ? 'h' : /width|inline/.test(n) ? 'w' : null);
+      let t;
+      // (min-width: 600px)
+      if ((t = inner.match(/^(min|max)-([a-z-]+)\s*:\s*(.+)$/))) {
+        const d = dim(t[2]); if (!d) return null;
+        const mode = t[1], v = t[3];
+        return (s, fs) => { const x = s[d], n = len(v, fs); const r = mode === 'min' ? x >= n : x <= n; return neg ? !r : r; };
+      }
+      // (width: 600px)
+      if ((t = inner.match(/^([a-z-]+)\s*:\s*(.+)$/))) {
+        const d = dim(t[1]); if (!d) return null;
+        return (s, fs) => { const r = Math.abs(s[d] - len(t[2], fs)) < 0.5; return neg ? !r : r; };
+      }
+      // (width >= 600px) / (600px < width <= 900px)
+      const ops = inner.split(/\s*(<=|>=|<|>)\s*/);
+      if (ops.length === 3 || ops.length === 5) {
+        const tests = [];
+        for (let i = 0; i + 2 < ops.length; i += 2) tests.push([ops[i], ops[i + 1], ops[i + 2]]);
+        return (s, fs) => {
+          const val = (x) => { const d = dim(x); return d ? s[d] : len(x, fs); };
+          const r = tests.every(([a, op, b]) => {
+            const A = val(a), B = val(b);
+            return op === '<' ? A < B : op === '<=' ? A <= B : op === '>' ? A > B : A >= B;
+          });
+          return neg ? !r : r;
+        };
+      }
+      return null;
+    };
+    const fns = parts.map((and) => and.map(feature));
+    if (fns.some((and) => and.some((f) => !f))) return null; // nepodporovaná podmínka
+    return (s, fs) => fns.some((and) => and.every((f) => f(s, fs)));
+  };
+
+  // pravidla uvnitř bloku → omezená na potomky kontejneru
+  const scope = (body, id) => {
+    let out = '';
+    for (const [head, inner] of topBlocks(body)) {
+      if (head.startsWith('@container')) continue; // vnořené kontejnery neřešíme
+      if (head.startsWith('@')) { out += `${head}{${scope(inner, id)}}`; continue; }
+      const sels = splitTop(head, ',').filter((s) => !/^(:root|html|body)\b/.test(s) && !s.includes('&'));
+      // :where() → stejná váha (specificita) jako původní pravidlo
+      if (sels.length) out += `${sels.map((s) => `:where([data-fxcq~="${id}"]) ${s}`).join(',')}{${inner}}`;
+    }
+    return out;
+  };
+
+  const rootNames = new Set();
+  const collect = () => {
+    let css = '';
+    for (const s of document.querySelectorAll('style:not([data-ferrox-cq]):not([data-ferrox-col]):not([data-ferrox-cqx])')) {
+      if (doneStyles.has(s)) continue;
+      doneStyles.add(s);
+      const text = s.textContent;
+      if (!/container/.test(text)) continue;
+      scanContainers(text);
+      if (!text.includes('@container')) continue;
+      for (const [head, body] of topBlocks(text)) {
+        const m = head.match(/^@container\s*([a-zA-Z_][\w-]*)?\s*(.*)$/);
+        if (!m || /style\(/.test(m[2])) continue;
+        const name = m[1] && !/^(not|style)$/.test(m[1]) ? m[1] : '';
+        const cond = name ? m[2] : (m[1] ? m[1] + ' ' + m[2] : m[2]);
+        const test = compile(cond.trim());
+        if (!test) continue;
+        const id = 'q' + blocks.length;
+        blocks.push({ id, name, test });
+        css += scope(body, id);
+      }
+    }
+    // jména kontejnerů na <body>/<html> → ty už převádí modul výše na @media
+    for (const [sel, c] of containers) {
+      try { if ((document.body && document.body.matches(sel)) || document.documentElement.matches(sel)) c.names.forEach((n) => rootNames.add(n)); } catch (_) {}
+    }
+    if (css) {
+      if (!sheet) { sheet = document.createElement('style'); sheet.dataset.ferroxCqx = '1'; }
+      sheet.textContent += css;
+      document.head && document.head.appendChild(sheet); // na konec – jako původní pravidla v pořadí
+    }
+  };
+
+  const measure = () => {
+    if (!blocks.length) return;
+    for (const [sel, c] of containers) {
+      if (!c.query) continue;
+      let els;
+      try { els = document.querySelectorAll(sel); } catch (_) { continue; }
+      for (const el of els) {
+        const root = el === document.body || el === document.documentElement;
+        const cs = getComputedStyle(el);
+        const fs = parseFloat(cs.fontSize) || 16;
+        const pad = (a, b) => (parseFloat(cs[a]) || 0) + (parseFloat(cs[b]) || 0);
+        const size = { w: el.clientWidth - pad('paddingLeft', 'paddingRight'), h: el.clientHeight - pad('paddingTop', 'paddingBottom') };
+        const on = [];
+        for (const b of blocks) {
+          // pojmenovaný dotaz jen na kontejner s tím jménem (kořenové řeší @media výše);
+          // nepojmenovaný jen na vnitřní kontejnery – na <body> by se uplatnil i tam, kam nepatří
+          if (b.name ? !c.names.includes(b.name) || (root && rootNames.has(b.name)) : root) continue;
+          if (b.test(size, fs)) on.push(b.id);
+        }
+        const v = on.join(' ');
+        if ((el.getAttribute('data-fxcq') || '') !== v) {
+          if (v) el.setAttribute('data-fxcq', v); else el.removeAttribute('data-fxcq');
+        }
+      }
+    }
+  };
+
+  let t = 0, busy = false;
+  const update = () => {
+    if (busy) return;
+    busy = true;
+    try { collect(); measure(); } catch (_) {}
+    busy = false;
+  };
+  const later = (ms = 120) => { clearTimeout(t); t = setTimeout(update, ms); };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', update, { once: true });
+  else update();
+  addEventListener('load', () => later(50), { once: true });
+  addEventListener('resize', () => later(60));
+  new MutationObserver((muts) => {
+    for (const m of muts) for (const n of m.addedNodes) if (n.nodeType === 1 && n.nodeName !== 'STYLE' || n.nodeName === 'STYLE' && !n.dataset.ferroxCqx) { later(); return; }
+  }).observe(document.documentElement, { childList: true, subtree: true });
+})();
+
+// Servo: inline <svg> kreslí jako samostatný obrázek bez stylů stránky – barva z CSS (`fill` ve
+// stylesheetu, `fill="currentColor"`) se ztratí a ikony vyjdou černé (na tmavém webu neviditelné:
+// mikrofon a Lens v hledání Googlu, šipky u „Související otázky“…). Spočítanou barvu proto zapíšeme
+// přímo do atributů SVG. Vícebarevné ikony s vlastními barvami (logo Googlu) zůstanou beze změny.
+(() => {
+  if (!window.__ferroxQ || window.__ferroxSvg) return;
+  window.__ferroxSvg = true;
+  const SHAPES = 'path,circle,rect,ellipse,polygon,polyline,line,g,text,tspan,use';
+  const seen = new WeakMap();
+  const isCur = (v) => /currentcolor/i.test(v || '');
+  const valid = (v) => v && v !== 'currentcolor' && v !== 'currentColor';
+
+  const paint = (el, prop, color, root) => {
+    const attr = el.getAttribute(prop);
+    if (attr && !isCur(attr)) return; // vlastní barva ikony
+    let v = '';
+    try { v = getComputedStyle(el).getPropertyValue(prop).trim(); } catch (_) {}
+    if (!valid(v) || isCur(v)) {
+      // Servo vlastnost nezná: vnitřní tvar bez barvy zdědí barvu z <svg>; <svg> a currentColor
+      // dostanou barvu textu (ikony Googlu ji používají); obrys jen když byl currentColor
+      if (!root && !isCur(attr)) return;
+      if (prop === 'stroke' && !isCur(attr)) return;
+      try { v = getComputedStyle(el).color || color; } catch (_) { v = color; }
+    }
+    if (prop === 'stroke' && v === 'none' && !attr) return;
+    if (attr !== v) el.setAttribute(prop, v);
+  };
+
+  const fix = (svg) => {
+    let color = '';
+    try { color = getComputedStyle(svg).color; } catch (_) { return; }
+    if (!color || seen.get(svg) === color) return;
+    seen.set(svg, color);
+    paint(svg, 'fill', color, true);
+    paint(svg, 'stroke', color, true);
+    for (const el of svg.querySelectorAll(SHAPES)) {
+      paint(el, 'fill', color, false);
+      paint(el, 'stroke', color, false);
+    }
+    for (const el of svg.querySelectorAll('stop[stop-color]')) {
+      if (isCur(el.getAttribute('stop-color'))) el.setAttribute('stop-color', color);
+    }
+  };
+
+  const fixAll = (root) => {
+    if (root.nodeName === 'svg' || root.nodeName === 'SVG') fix(root);
+    if (root.querySelectorAll) for (const s of root.querySelectorAll('svg')) fix(s);
+  };
+  const run = () => fixAll(document);
+  let t = 0;
+  const pending = new Set();
+  const flush = () => { for (const n of pending) if (n.isConnected) fixAll(n); pending.clear(); };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', run, { once: true });
+  else run();
+  addEventListener('load', run, { once: true });
+  new MutationObserver((muts) => {
+    for (const m of muts) for (const n of m.addedNodes) if (n.nodeType === 1) pending.add(n);
+    if (pending.size) { clearTimeout(t); t = setTimeout(flush, 80); }
+  }).observe(document.documentElement, { childList: true, subtree: true });
+  // změna motivu (tmavý/světlý) → barvy znovu
+  try { matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => setTimeout(run, 100)); } catch (_) {}
+})();
+
+// Servo: novější barevné funkce CSS (`color-mix()`, `rgb(from …)`) a výchozí hodnoty proměnných
+// z `@property`. Když je Servo neumí, deklarace se zahodí a weby (Google) mají jiné / chybějící
+// barvy pozadí při najetí myší, vypnutých tlačítek apod. Spočítáme je tady a přidáme jako běžné
+// barvy. Zapne se jen když `CSS.supports` řekne, že engine danou věc nezná.
+(() => {
+  if (!window.__ferroxQ || window.__ferroxColors) return;
+  window.__ferroxColors = true;
+  const sup = (v) => { try { return CSS.supports('color', v); } catch (_) { return true; } };
+  const needMix = !sup('color-mix(in srgb, red 50%, blue)');
+  const needFrom = !sup('rgb(from red r g b / 0.5)');
+  const needProp = !(window.CSS && typeof CSS.registerProperty === 'function');
+  if (!needMix && !needFrom && !needProp) return;
+  const done = new WeakSet();
+
+  // ---- barvy
+  const NAMED = { transparent: [0, 0, 0, 0], black: [0, 0, 0, 1], white: [255, 255, 255, 1] };
+  let ctx = null;
+  try { ctx = document.createElement('canvas').getContext('2d'); } catch (_) {}
+  const parseColor = (c) => {
+    c = c.trim().toLowerCase();
+    if (NAMED[c]) return NAMED[c];
+    let m = c.match(/^#([0-9a-f]{3,8})$/);
+    if (m) {
+      let h = m[1];
+      if (h.length <= 4) h = [...h].map((x) => x + x).join('');
+      const n = (i) => parseInt(h.slice(i, i + 2), 16);
+      return [n(0), n(2), n(4), h.length === 8 ? n(6) / 255 : 1];
+    }
+    m = c.match(/^rgba?\(([^)]+)\)$/);
+    if (m) {
+      const p = m[1].split(/[\s,/]+/).filter(Boolean).map((x) => (x.endsWith('%') ? parseFloat(x) / 100 : parseFloat(x)));
+      if (p.length >= 3 && p.every((x) => !isNaN(x))) return [p[0], p[1], p[2], p[3] ?? 1];
+    }
+    if (ctx) { // jméno barvy, hsl() … → nechá spočítat canvas
+      ctx.fillStyle = '#010203';
+      ctx.fillStyle = c;
+      const s = String(ctx.fillStyle);
+      if (s !== '#010203' || c === '#010203') return s === c ? null : parseColor(s);
+    }
+    return null;
+  };
+  const fmt = ([r, g, b, a]) => `rgba(${Math.round(r)}, ${Math.round(g)}, ${Math.round(b)}, ${+a.toFixed(4)})`;
+
+  // argumenty funkce rozdělené čárkami na nejvyšší úrovni
+  const splitTop = (s, sep = ',') => {
+    const out = []; let depth = 0, cur = '';
+    for (const ch of s) {
+      if (ch === '(') depth++;
+      else if (ch === ')') depth--;
+      if (ch === sep && depth === 0) { out.push(cur); cur = ''; } else cur += ch;
+    }
+    out.push(cur);
+    return out.map((x) => x.trim());
+  };
+  // najde `name(` a vrátí [začátek, konec, vnitřek] s vyváženými závorkami
+  const findCall = (s, name, from = 0) => {
+    const i = s.indexOf(name + '(', from);
+    if (i < 0) return null;
+    let depth = 0;
+    for (let j = i + name.length; j < s.length; j++) {
+      if (s[j] === '(') depth++;
+      else if (s[j] === ')' && --depth === 0) return [i, j + 1, s.slice(i + name.length + 1, j)];
+    }
+    return null;
+  };
+
+  let rootStyle = null;
+  const varValue = (name) => {
+    try {
+      rootStyle = rootStyle || getComputedStyle(document.body || document.documentElement);
+      return rootStyle.getPropertyValue(name).trim() || getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    } catch (_) { return ''; }
+  };
+  const resolveVars = (v, depth = 0) => {
+    if (depth > 8) return null;
+    let c;
+    while ((c = findCall(v, 'var'))) {
+      const [a, b, inner] = c;
+      const [name, ...fb] = splitTop(inner);
+      let val = varValue(name);
+      if (!val && fb.length) val = resolveVars(fb.join(','), depth + 1);
+      if (!val) return null;
+      v = v.slice(0, a) + val + v.slice(b);
+    }
+    return v;
+  };
+
+  const mix = (inner) => {
+    const [space, a, b] = splitTop(inner);
+    if (!/^in\s+(srgb|srgb-linear|oklab|oklch|lab|lch|hsl|hwb|xyz)/.test(space) || !a || !b) return null;
+    const pct = (s) => { const m = s.match(/(-?[\d.]+)%/); return m ? parseFloat(m[1]) / 100 : null; };
+    const col = (s) => s.replace(/(-?[\d.]+)%/, '').trim();
+    let p1 = pct(a), p2 = pct(b);
+    if (p1 == null && p2 == null) p1 = p2 = 0.5;
+    else if (p1 == null) p1 = 1 - p2;
+    else if (p2 == null) p2 = 1 - p1;
+    const c1 = evalColor(col(a)), c2 = evalColor(col(b));
+    if (!c1 || !c2) return null;
+    const sum = p1 + p2 || 1;
+    const w1 = p1 / sum, w2 = p2 / sum;
+    const al = c1[3] * w1 + c2[3] * w2;
+    const ch = (i) => (al ? (c1[i] * c1[3] * w1 + c2[i] * c2[3] * w2) / al : 0);
+    return [ch(0), ch(1), ch(2), al * Math.min(1, sum)];
+  };
+  const from = (inner) => {
+    const m = inner.match(/^from\s+(.+?)\s+r\s+g\s+b\s*(?:\/\s*([\d.]+%?|alpha))?\s*$/);
+    if (!m) return null;
+    const c = evalColor(m[1]);
+    if (!c) return null;
+    const a = !m[2] || m[2] === 'alpha' ? c[3] : m[2].endsWith('%') ? parseFloat(m[2]) / 100 : parseFloat(m[2]);
+    return [c[0], c[1], c[2], a];
+  };
+  // barva, která může obsahovat color-mix / rgb(from …) (i vnořené)
+  const evalColor = (s) => {
+    s = s.trim();
+    for (const [name, fn] of [['color-mix', mix], ['rgb', from], ['rgba', from]]) {
+      if (s.startsWith(name + '(') && (name === 'color-mix' || /^rgba?\(\s*from\s/.test(s))) {
+        const c = findCall(s, name);
+        if (c && c[1] === s.length) return fn(c[2].trim());
+      }
+    }
+    return parseColor(s);
+  };
+  // hodnota deklarace → nahradí color-mix(…) a rgb(from …) spočítanými barvami
+  const compute = (value) => {
+    let v = resolveVars(value);
+    if (v == null) return null;
+    for (const name of ['color-mix', 'rgb', 'rgba']) {
+      let c, guard = 0;
+      while ((c = findCall(v, name)) && guard++ < 20) {
+        if (name !== 'color-mix' && !/^\s*from\s/.test(c[2])) { // obyčejné rgb(…) přeskočit
+          const next = findCall(v, name, c[1]);
+          if (!next) break;
+          c = next;
+        }
+        const col = evalColor(v.slice(c[0], c[1]));
+        if (!col) return null;
+        v = v.slice(0, c[0]) + fmt(col) + v.slice(c[1]);
+      }
+    }
+    return v;
+  };
+
+  // pravidla na nejvyšší úrovni (bez @media apod.) – `[selektor, deklarace]`
+  const topRules = (css) => {
+    const out = []; let depth = 0, start = 0, sel = '';
+    for (let i = 0; i < css.length; i++) {
+      const ch = css[i];
+      if (ch === '{') { if (depth === 0) { sel = css.slice(start, i).trim(); start = i + 1; } depth++; }
+      else if (ch === '}') { depth--; if (depth === 0) { if (!sel.startsWith('@')) out.push([sel, css.slice(start, i)]); start = i + 1; } if (depth < 0) depth = 0; }
+      else if (ch === ';' && depth === 0) start = i + 1;
+    }
+    return out;
+  };
+
+  const process = (css) => {
+    let out = '';
+    if (needProp && css.includes('@property')) {
+      const init = [];
+      for (const m of css.matchAll(/@property\s+(--[\w-]+)\s*\{([^}]*)\}/g)) {
+        const iv = m[2].match(/initial-value\s*:\s*([^;]+)/);
+        if (iv) init.push(`${m[1]}:${iv[1].trim()}`);
+      }
+      if (init.length) out += `:where(:root){${init.join(';')}}\n`;
+    }
+    if ((needMix && css.includes('color-mix(')) || (needFrom && /rgba?\(\s*from\s/.test(css))) {
+      for (const [sel, body] of topRules(css)) {
+        if (!body.includes('color-mix(') && !/rgba?\(\s*from\s/.test(body)) continue;
+        const decls = [];
+        for (const d of splitTop(body, ';')) {
+          const k = d.indexOf(':');
+          if (k < 0) continue;
+          const prop = d.slice(0, k).trim(), val = d.slice(k + 1).trim();
+          if (!val.includes('color-mix(') && !/rgba?\(\s*from\s/.test(val)) continue;
+          const imp = /!important\s*$/.test(val);
+          const v = compute(val.replace(/!important\s*$/, ''));
+          if (v) decls.push(`${prop}:${v}${imp ? ' !important' : ''}`);
+        }
+        if (decls.length) out += `${sel}{${decls.join(';')}}\n`;
+      }
+    }
+    return out;
+  };
+
+  const run = () => {
+    rootStyle = null;
+    for (const s of document.querySelectorAll('style:not([data-ferrox-cq]):not([data-ferrox-col])')) {
+      if (done.has(s)) continue;
+      done.add(s);
+      const css = process(s.textContent);
+      if (!css) continue;
+      const add = document.createElement('style');
+      add.dataset.ferroxCol = '1';
+      add.textContent = css;
+      s.after(add);
+    }
+  };
+  let t = 0;
+  const later = () => { clearTimeout(t); t = setTimeout(run, 60); };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', run, { once: true });
+  else run();
+  new MutationObserver((muts) => {
+    for (const m of muts) for (const n of m.addedNodes) if (n.nodeName === 'STYLE') { later(); return; }
+  }).observe(document.documentElement, { childList: true, subtree: true });
+})();
+
 // Servo: doplní funkce prohlížeče, které Servo zatím nemá a weby je volají bez kontroly
 // (jinak spadnou celé skripty stránky → nefunkční menu, tlačítka, prázdná stránka).
 // Doplní se jen to, co opravdu chybí – v jiném enginu se nic nemění.
