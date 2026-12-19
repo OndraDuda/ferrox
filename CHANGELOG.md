@@ -3,6 +3,10 @@
 Nejnovější verze je nahoře. Text pod nadpisem verze se ukáže v Nastavení → Aktualizace
 a jako popis vydání na GitHubu (OndraDuda/ferrox-releases).
 
+## 0.5.4
+- Servo: opravené rozložení výsledků Googlu – výsledky a vyhledávací pole už nevjíždějí pod levý panel
+- Servo: weby, které rozvržení řídí podle šířky stránky přes CSS container queries na celé stránce, se zobrazí stejně jako v Chrome
+
 ## 0.5.3
 - Najít na stránce (Ctrl+F): lišta s počtem výsledků, Enter / Shift+Enter nebo F3 přeskakuje mezi výsledky; hledá bez ohledu na velikost písmen i diakritiku („skola“ najde „škola“) – v Servu i v systémovém enginu
 - Při spuštění pokračovat tam, kde jsem skončil: v Nastavení → Při spuštění se dá zapnout obnovení karet z minula (karty se ukládají průběžně, přežijí i pád nebo vypnutí počítače)

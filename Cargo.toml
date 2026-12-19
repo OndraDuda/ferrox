@@ -1,6 +1,6 @@
 [package]
 name = "ferrox"
-version = "0.5.3"
+version = "0.5.4"
 edition = "2024"
 description = "Ferrox – prohlížeč v Rustu s vlastním enginem Servo, záložním systémovým enginem a vestavěnými štíty (adblock z Brave)"
 authors = ["Ondřej Duda"]
