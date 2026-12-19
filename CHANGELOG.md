@@ -3,6 +3,11 @@
 Nejnovější verze je nahoře. Text pod nadpisem verze se ukáže v Nastavení → Aktualizace
 a jako popis vydání na GitHubu (OndraDuda/ferrox-releases).
 
+## 0.5.2
+- Servo: plynulé posouvání kolečkem myši – stránka se místo skoků plynule dorolí (jako v Chrome a Firefoxu), stejně rychle při 60 i 144 Hz
+- Servo: posun kolečkem odpovídá ostatním prohlížečům (~120 px na zub) a rychlé točení se sčítá
+- Touchpad a Magic Mouse posouvají dál přesně podle prstů
+
 ## 0.5.1
 - macOS: opravené zvětšování a zmenšování okna – stránka se při tažení za okraj už nenatahuje ani neposkakuje a po změně velikosti sedí přesně do okna
 - macOS: zelené tlačítko (celá obrazovka) – po návratu z celé obrazovky se lišta vrátí na místo
