@@ -453,6 +453,8 @@ pub enum Pointer {
     Button { down: bool, button: u16, x: f32, y: f32 },
     /// posun v pixelech (kladné y = nahoru), jako WheelDelta v Servu
     Wheel { dx: f64, dy: f64, x: f32, y: f32 },
+    /// zub kolečka myši (v řádcích) – okno ho rozloží do plynulého posunu (viz `Browser::smooth_wheel`)
+    WheelLine { dx: f64, dy: f64, x: f32, y: f32 },
     Leave,
 }
 
@@ -474,6 +476,12 @@ pub fn pointer_event(p: Pointer, mods: Modifiers) -> Option<InputEvent> {
         }
         Pointer::Wheel { dx, dy, x, y } => InputEvent::Wheel(WheelEvent::new(
             WheelDelta { x: dx, y: dy, z: 0.0, mode: WheelMode::DeltaPixel },
+            point(x, y),
+            mods,
+        )),
+        // (normálně ho zpracuje okno plynule; kdyby sem došel, posune skokem)
+        Pointer::WheelLine { dx, dy, x, y } => InputEvent::Wheel(WheelEvent::new(
+            WheelDelta { x: dx * 60.0, y: dy * 60.0, z: 0.0, mode: WheelMode::DeltaPixel },
             point(x, y),
             mods,
         )),

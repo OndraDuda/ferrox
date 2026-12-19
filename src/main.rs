@@ -191,6 +191,11 @@ struct Browser {
     closed: Vec<String>,
     /// kdy se naposledy otevíralo anonymní okno (ochrana proti zahlcení okny)
     last_private: Option<Instant>,
+    /// plynulé posouvání kolečkem v Servu: zbývající posun (px), kde a kdy byl poslední krok
+    scroll_rem: (f64, f64),
+    scroll_at: (f32, f32),
+    scroll_tick: Instant,
+    scroll_tab: u32,
     /// dorovnání rozvržení chvíli po změně velikosti okna (animace maximalizace / celé obrazovky
     /// mohou poslat poslední velikost dřív, než okno doopravdy doběhne)
     relayout_at: Vec<Instant>,
@@ -1967,7 +1972,7 @@ impl Browser {
         if let Some(r) = self.relayout_at.first() {
             poll = Some(poll.map_or(*r, |p| p.min(*r)));
         }
-        if self.servo_animating() {
+        if self.servo_animating() || self.scroll_rem != (0.0, 0.0) {
             // snímek za snímkem podle monitoru (144 Hz monitor = 144 snímků za sekundu), dokud animace běží
             let frame = Instant::now() + self.frame_interval;
             return Some(poll.map_or(frame, |p| p.min(frame)));
@@ -2002,6 +2007,17 @@ impl Browser {
             self.focus_content();
         }
         let mods = servo_engine::modifiers(self.mods);
+        // zub kolečka: Ctrl = zoom, jinak plynulý posun
+        if let Pointer::WheelLine { dx, dy, x, y } = p {
+            if mods.contains(servo::Modifiers::CONTROL) {
+                if dy != 0.0 {
+                    self.zoom(if dy > 0.0 { 1.1 } else { 1.0 / 1.1 });
+                }
+            } else {
+                self.smooth_wheel(dx, dy, x, y);
+            }
+            return;
+        }
         // Ctrl + kolečko = zoom
         if let Pointer::Wheel { dy, .. } = p {
             if mods.contains(servo::Modifiers::CONTROL) {
@@ -2023,6 +2039,64 @@ impl Browser {
         }
     }
 
+    /// Zub kolečka → plynulý posun: místo skoku o celý kus se stránka během ~180 ms dorolí
+    /// (ease-out), jako v Chrome/Firefoxu. Do stránky jde posun po malých dílech jako z touchpadu,
+    /// takže weby s vlastním posouváním (mapy, slidery) dál dostávají události kolečka.
+    fn smooth_wheel(&mut self, dx: f64, dy: f64, x: f32, y: f32) {
+        // 40 px na řádek: Windows posílá na zub 3 řádky (nastavení systému) → ~120 px na zub,
+        // macOS posílá řádky i se zrychlením (rychlé točení posune dál)
+        let line = 40.0 * self.scale();
+        let now = Instant::now();
+        let idle = self.scroll_rem == (0.0, 0.0) || self.scroll_tab != self.active;
+        if idle {
+            self.scroll_rem = (0.0, 0.0);
+            // první krok hned (ať posun reaguje bez zpoždění)
+            self.scroll_tick = now - Duration::from_millis(16);
+        }
+        // změna směru zahodí zbytek původního pohybu
+        let add = |rem: f64, d: f64| if rem != 0.0 && rem.signum() != d.signum() && d != 0.0 { d } else { rem + d };
+        self.scroll_rem = (add(self.scroll_rem.0, dx * line), add(self.scroll_rem.1, dy * line));
+        self.scroll_at = (x, y);
+        self.scroll_tab = self.active;
+        self.scroll_step();
+    }
+
+    /// Jeden krok plynulého posunu (volá se každý snímek, dokud něco zbývá).
+    fn scroll_step(&mut self) {
+        if self.scroll_rem == (0.0, 0.0) {
+            return;
+        }
+        if self.scroll_tab != self.active || self.servo_tab_active().is_none() {
+            self.scroll_rem = (0.0, 0.0);
+            return;
+        }
+        let now = Instant::now();
+        let dt = now.duration_since(self.scroll_tick).as_secs_f64().min(0.1);
+        if dt <= 0.0 {
+            return;
+        }
+        self.scroll_tick = now;
+        // exponenciální doběh: τ = 55 ms → 95 % dráhy za ~165 ms
+        let f = 1.0 - (-dt / 0.055).exp();
+        let step = |rem: f64| {
+            let s = rem * f;
+            // zbytek pod 1 px dojet naráz
+            if (rem - s).abs() < 1.0 { rem } else { s }
+        };
+        let (sx, sy) = (step(self.scroll_rem.0), step(self.scroll_rem.1));
+        self.scroll_rem = (self.scroll_rem.0 - sx, self.scroll_rem.1 - sy);
+        if sx == 0.0 && sy == 0.0 {
+            return;
+        }
+        let (x, y) = self.scroll_at;
+        let mods = servo_engine::modifiers(self.mods);
+        if let (Some(wv), Some(ev)) =
+            (self.servo_tab_active(), servo_engine::pointer_event(Pointer::Wheel { dx: sx, dy: sy, x, y }, mods))
+        {
+            wv.notify_input_event(ev);
+        }
+    }
+
     /// Myš z okna (tao) → do Serva, pokud je nad obsahem a aktivní karta je v Servu.
     fn window_pointer(&mut self, kind: &str, button: u16, delta: (f64, f64)) {
         if self.servo_tab_active().is_none() || cfg!(target_os = "linux") {
@@ -2038,6 +2112,7 @@ impl Browser {
             "move" => Pointer::Move(x, y),
             "down" => Pointer::Button { down: true, button, x, y },
             "up" => Pointer::Button { down: false, button, x, y },
+            "wheel_line" => Pointer::WheelLine { dx: delta.0, dy: delta.1, x, y },
             _ => Pointer::Wheel { dx: delta.0, dy: delta.1, x, y },
         };
         self.pointer(p);
@@ -2863,17 +2938,20 @@ fn connect_linux_pointer(area: &gtk::DrawingArea, queue: Rc<RefCell<Vec<Pointer>
         let (x, y) = e.position();
         let s = scale(w);
         const LINE: f64 = 60.0;
-        let (dx, dy) = match e.direction() {
-            gdk::ScrollDirection::Up => (0.0, LINE),
-            gdk::ScrollDirection::Down => (0.0, -LINE),
-            gdk::ScrollDirection::Left => (LINE, 0.0),
-            gdk::ScrollDirection::Right => (-LINE, 0.0),
+        let (x, y) = ((x * s) as f32, (y * s) as f32);
+        // zuby kolečka → plynulý posun v okně; touchpad (Smooth) už plynulý je
+        let line = |dx: f64, dy: f64| Pointer::WheelLine { dx, dy, x, y };
+        p(match e.direction() {
+            // zub = 3 řádky (jako výchozí nastavení na Windows)
+            gdk::ScrollDirection::Up => line(0.0, 3.0),
+            gdk::ScrollDirection::Down => line(0.0, -3.0),
+            gdk::ScrollDirection::Left => line(3.0, 0.0),
+            gdk::ScrollDirection::Right => line(-3.0, 0.0),
             _ => {
                 let (dx, dy) = e.delta();
-                (-dx * LINE, -dy * LINE)
+                Pointer::Wheel { dx: -dx * LINE, dy: -dy * LINE, x, y }
             }
-        };
-        p(Pointer::Wheel { dx, dy, x: (x * s) as f32, y: (y * s) as f32 });
+        });
         Propagation::Stop
     });
     let p = push;
@@ -3117,6 +3195,10 @@ fn main() -> wry::Result<()> {
         closed: Vec::new(),
         last_private: None,
         relayout_at: Vec::new(),
+        scroll_rem: (0.0, 0.0),
+        scroll_at: (0.0, 0.0),
+        scroll_tick: Instant::now(),
+        scroll_tab: 0,
         #[cfg(target_os = "macos")]
         native_fs: false,
         #[cfg(target_os = "macos")]
@@ -3224,12 +3306,13 @@ fn main() -> wry::Result<()> {
                 }
                 WindowEvent::MouseWheel { delta, .. } => {
                     browser.wake_polling();
-                    let (dx, dy) = match delta {
-                        MouseScrollDelta::LineDelta(x, y) => (x as f64 * 60.0, y as f64 * 60.0),
-                        MouseScrollDelta::PixelDelta(p) => (p.x, p.y),
-                        _ => (0.0, 0.0),
-                    };
-                    browser.window_pointer("wheel", 0, (dx, dy));
+                    match delta {
+                        // kolečko myši (zuby) → plynulý posun
+                        MouseScrollDelta::LineDelta(x, y) => browser.window_pointer("wheel_line", 0, (x as f64, y as f64)),
+                        // touchpad / Magic Mouse – už plynulé od systému
+                        MouseScrollDelta::PixelDelta(p) => browser.window_pointer("wheel", 0, (p.x, p.y)),
+                        _ => {}
+                    }
                 }
                 WindowEvent::KeyboardInput { event, .. } => {
                     browser.wake_polling();
@@ -3265,6 +3348,7 @@ fn main() -> wry::Result<()> {
                     browser.pointer(p);
                 }
                 if browser.servo.is_some() {
+                    browser.scroll_step();
                     keep = browser.servo_events();
                     browser.poll_servo();
                     browser.paint();
