@@ -93,6 +93,101 @@
   addEventListener('load', () => schedule(true));
 })();
 
+// Servo: container queries na <html>/<body> (např. Google: `body.srp { container: srp / inline-size }`
+// a `@container srp (min-width: 756px) { … }`) Servo nevyhodnotí – stránka pak spadne do úzkého
+// základního rozvržení (výsledky Googlu vjedou pod levý panel). Kontejner na <body> je široký
+// jako okno, takže stejné podmínky jde přepsat na @media a přidat hned za původní styl.
+(() => {
+  if (!window.__ferroxQ || window.__ferroxCQ) return;
+  window.__ferroxCQ = true;
+  const done = new WeakSet();
+
+  // jména kontejnerů na <html>/<body>
+  const rootNames = (styles) => {
+    const names = new Set();
+    for (const el of [document.documentElement, document.body]) {
+      if (!el) continue;
+      try {
+        const cs = getComputedStyle(el);
+        const type = cs.containerType || cs.getPropertyValue('container-type');
+        const name = cs.containerName || cs.getPropertyValue('container-name');
+        if (type && type !== 'normal' && name && name !== 'none') name.split(/\s+/).forEach((n) => n && names.add(n));
+      } catch (_) {}
+    }
+    // Servo nemusí vlastnosti container-* počítat → najít je přímo v CSS (`.srp{container:srp/…}`)
+    const decl = /([^{}@;]{1,200})\{[^{}]*?\bcontainer(?:-name)?\s*:\s*([a-zA-Z_][\w-]*)/g;
+    for (const css of styles) {
+      for (const m of css.matchAll(decl)) {
+        const sel = m[1].trim();
+        try {
+          if ((document.body && document.body.matches(sel)) || document.documentElement.matches(sel)) names.add(m[2]);
+        } catch (_) {}
+      }
+    }
+    return names;
+  };
+
+  // podmínka kontejneru → podmínka @media (inline-size = šířka okna)
+  const toMedia = (cond) => cond.replace(/\binline-size\b/g, 'width').replace(/\bblock-size\b/g, 'height');
+
+  // vytáhne bloky `@container <jméno> (…) { … }` pro kořenové kontejnery a přepíše je na @media
+  const convert = (css, names) => {
+    let out = '';
+    const head = /@container\s+([a-zA-Z_][\w-]*)\s*(?=[(n])/g;
+    let m;
+    while ((m = head.exec(css))) {
+      const open = css.indexOf('{', head.lastIndex);
+      if (open < 0) break;
+      let depth = 0, i = open;
+      for (; i < css.length; i++) {
+        const c = css[i];
+        if (c === '{') depth++;
+        else if (c === '}' && --depth === 0) break;
+      }
+      const cond = css.slice(head.lastIndex, open).trim();
+      if (names.has(m[1]) && !cond.includes('style(')) {
+        // vnořené @container stejného kontejneru taky na @media
+        const body = css.slice(open + 1, i).replace(/@container\s+([a-zA-Z_][\w-]*)\s+([^{]*)\{/g,
+          (all, n, c) => (names.has(n) && !c.includes('style(') ? '@media ' + toMedia(c) + '{' : all));
+        out += '@media ' + toMedia(cond) + '{' + body + '}\n';
+      }
+      head.lastIndex = i + 1;
+    }
+    return out;
+  };
+
+  const run = () => {
+    const els = [...document.querySelectorAll('style:not([data-ferrox-cq])')].filter((s) => !done.has(s));
+    const fresh = els.filter((s) => s.textContent.includes('@container'));
+    if (!fresh.length) return;
+    const names = rootNames([...document.querySelectorAll('style:not([data-ferrox-cq])')].map((s) => s.textContent));
+    if (!names.size) return; // <body> zatím nemá třídu kontejneru → zkusí se znovu při další změně
+    for (const s of els) done.add(s);
+    for (const s of fresh) {
+      const css = convert(s.textContent, names);
+      if (!css) continue;
+      const add = document.createElement('style');
+      add.dataset.ferroxCq = '1';
+      add.textContent = css;
+      s.after(add); // hned za původní styl – pořadí pravidel (kaskáda) zůstane stejné
+    }
+  };
+
+  let t = 0;
+  const later = () => { clearTimeout(t); t = setTimeout(run, 50); };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', run, { once: true });
+  else run();
+  // nové <style> kdekoli v dokumentu
+  new MutationObserver((muts) => {
+    for (const m of muts) for (const n of m.addedNodes) if (n.nodeName === 'STYLE') { later(); return; }
+  }).observe(document.documentElement, { childList: true, subtree: true });
+  // třída kontejneru se na <html>/<body> může objevit až později
+  const attrs = new MutationObserver(later);
+  attrs.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+  const watchBody = () => document.body && attrs.observe(document.body, { attributes: true, attributeFilter: ['class'] });
+  if (document.body) watchBody(); else document.addEventListener('DOMContentLoaded', watchBody, { once: true });
+})();
+
 // Servo: doplní funkce prohlížeče, které Servo zatím nemá a weby je volají bez kontroly
 // (jinak spadnou celé skripty stránky → nefunkční menu, tlačítka, prázdná stránka).
 // Doplní se jen to, co opravdu chybí – v jiném enginu se nic nemění.
