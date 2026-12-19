@@ -3,6 +3,11 @@
 Nejnovější verze je nahoře. Text pod nadpisem verze se ukáže v Nastavení → Aktualizace
 a jako popis vydání na GitHubu (OndraDuda/ferrox-releases).
 
+## 0.5.5
+- Servo: ikony jsou zase vidět – mikrofon, Lens a klávesnice ve vyhledávání Googlu, šipky u „Související otázky“ a další ikony, které dřív vycházely černé (na tmavém webu neviditelné)
+- Servo: Google ukazuje i pravý panel se zdroji u „Přehledu od AI“ a rozložení karet výsledků sedí (container queries na vnitřních prvcích)
+- Servo: správné barvy pozadí při najetí myší a u vypnutých tlačítek (dopočítání `color-mix()` a `rgb(from …)`, když je engine neumí)
+
 ## 0.5.4
 - Servo: opravené rozložení výsledků Googlu – výsledky a vyhledávací pole už nevjíždějí pod levý panel
 - Servo: weby, které rozvržení řídí podle šířky stránky přes CSS container queries na celé stránce, se zobrazí stejně jako v Chrome
