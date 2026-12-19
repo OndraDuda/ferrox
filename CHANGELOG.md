@@ -3,6 +3,11 @@
 Nejnovější verze je nahoře. Text pod nadpisem verze se ukáže v Nastavení → Aktualizace
 a jako popis vydání na GitHubu (OndraDuda/ferrox-releases).
 
+## 0.5.1
+- macOS: opravené zvětšování a zmenšování okna – stránka se při tažení za okraj už nenatahuje ani neposkakuje a po změně velikosti sedí přesně do okna
+- macOS: zelené tlačítko (celá obrazovka) – po návratu z celé obrazovky se lišta vrátí na místo
+- macOS: dvojklik na lištu funguje spolehlivě a řídí se nastavením systému (zvětšit / minimalizovat / nic)
+
 ## 0.5.0
 - Anonymní okna (Ctrl+Shift+N nebo tlačítko s brýlemi v liště): historie, cookies, přihlášení a data webů se neukládají a po zavření okna zmizí; fialová lišta a odznak „Anonymní“
 - Ctrl+Shift+T znovu otevře naposledy zavřenou kartu
