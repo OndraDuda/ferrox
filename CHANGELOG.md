@@ -3,6 +3,12 @@
 Nejnovější verze je nahoře. Text pod nadpisem verze se ukáže v Nastavení → Aktualizace
 a jako popis vydání na GitHubu (OndraDuda/ferrox-releases).
 
+## 0.5.3
+- Najít na stránce (Ctrl+F): lišta s počtem výsledků, Enter / Shift+Enter nebo F3 přeskakuje mezi výsledky; hledá bez ohledu na velikost písmen i diakritiku („skola“ najde „škola“) – v Servu i v systémovém enginu
+- Při spuštění pokračovat tam, kde jsem skončil: v Nastavení → Při spuštění se dá zapnout obnovení karet z minula (karty se ukládají průběžně, přežijí i pád nebo vypnutí počítače)
+- Anonymní okno se na Windows otevírá výrazně rychleji (InPrivate ve sdíleném profilu WebView2, nezakládá se nový profil)
+- Nastavení: přehled všech klávesových zkratek
+
 ## 0.5.2
 - Servo: plynulé posouvání kolečkem myši – stránka se místo skoků plynule dorolí (jako v Chrome a Firefoxu), stejně rychle při 60 i 144 Hz
 - Servo: posun kolečkem odpovídá ostatním prohlížečům (~120 px na zub) a rychlé točení se sčítá
