@@ -191,6 +191,16 @@ struct Browser {
     closed: Vec<String>,
     /// kdy se naposledy otevíralo anonymní okno (ochrana proti zahlcení okny)
     last_private: Option<Instant>,
+    /// dorovnání rozvržení chvíli po změně velikosti okna (animace maximalizace / celé obrazovky
+    /// mohou poslat poslední velikost dřív, než okno doopravdy doběhne)
+    relayout_at: Vec<Instant>,
+    /// macOS: okno je v nativní celé obrazovce (zelené tlačítko / F11)
+    #[cfg(target_os = "macos")]
+    native_fs: bool,
+    /// macOS: první klik na prázdné místo lišty (dvojklik pozná Ferrox sám – tažení okna
+    /// spolkne událost, takže stránka lišty dvojklik nevidí)
+    #[cfg(target_os = "macos")]
+    last_title_click: Option<Instant>,
     /// Linux: GTK kontejner, do kterého se skládají webview
     #[cfg(target_os = "linux")]
     fixed: gtk::Fixed,
@@ -433,6 +443,8 @@ impl Browser {
                 return None;
             }
         };
+        #[cfg(target_os = "macos")]
+        mac_autoresize(&webview, true);
 
         // tmavý / světlý vzhled webů podle Nastavení (stejně jako v Servu)
         #[cfg(windows)]
@@ -1951,7 +1963,10 @@ impl Browser {
 
     fn next_poll(&self) -> Option<Instant> {
         let any = self.tabs.iter().any(|t| matches!(t.view, View::Servo(_)));
-        let poll = any.then(|| self.last_poll + self.poll_interval());
+        let mut poll = any.then(|| self.last_poll + self.poll_interval());
+        if let Some(r) = self.relayout_at.first() {
+            poll = Some(poll.map_or(*r, |p| p.min(*r)));
+        }
         if self.servo_animating() {
             // snímek za snímkem podle monitoru (144 Hz monitor = 144 snímků za sekundu), dokud animace běží
             let frame = Instant::now() + self.frame_interval;
@@ -2142,6 +2157,15 @@ impl Browser {
                     "suggest_data" => self.send_suggestions(),
                     // vlastní záhlaví okna (systémový pruh okna je skrytý)
                     "win_drag" => {
+                        #[cfg(target_os = "macos")]
+                        {
+                            let interval = Duration::from_secs_f64(mac_double_click_interval());
+                            if self.last_title_click.take().is_some_and(|t| t.elapsed() < interval) {
+                                mac_titlebar_double_click(&self.window);
+                                return true;
+                            }
+                            self.last_title_click = Some(Instant::now());
+                        }
                         let _ = self.window.drag_window();
                     }
                     "win_min" => self.window.set_minimized(true),
@@ -2721,6 +2745,59 @@ fn mac_menu() -> muda::Menu {
     menu
 }
 
+/// macOS: ať webview při tažení za okraj okna rostou s oknem hned (horní okraj zůstane na místě),
+/// ne až po přepočtu rozvržení – jinak lišta a stránka během tažení poskakují.
+/// `fill` = obsah karty (šířka i výška), jinak lišta (jen šířka).
+#[cfg(target_os = "macos")]
+fn mac_autoresize(webview: &WebView, fill: bool) {
+    use objc2_app_kit::NSAutoresizingMaskOptions as M;
+    use wry::WebViewExtMacOS;
+    let mask = if fill { M::ViewWidthSizable | M::ViewHeightSizable } else { M::ViewWidthSizable | M::ViewMinYMargin };
+    #[allow(unused_unsafe)]
+    unsafe {
+        webview.webview().setAutoresizingMask(mask)
+    };
+}
+
+/// macOS: jak dlouho smí trvat dvojklik (Nastavení systému → Myš).
+#[cfg(target_os = "macos")]
+fn mac_double_click_interval() -> f64 {
+    use objc2::{class, msg_send};
+    let iv: f64 = unsafe { msg_send![class!(NSEvent), doubleClickInterval] };
+    if iv > 0.05 && iv < 5.0 { iv } else { 0.5 }
+}
+
+/// macOS: dvojklik na záhlaví okna podle nastavení systému („Při dvojkliku na záhlaví okna“):
+/// zvětšit (výchozí), minimalizovat, nebo nic.
+#[cfg(target_os = "macos")]
+fn mac_titlebar_double_click(window: &tao::window::Window) {
+    use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
+    use objc2_foundation::NSString;
+    use tao::platform::macos::WindowExtMacOS;
+    let ns_window = window.ns_window() as *mut AnyObject;
+    if ns_window.is_null() {
+        return;
+    }
+    let action: Option<Retained<NSString>> = unsafe {
+        let defaults: Retained<AnyObject> = msg_send![class!(NSUserDefaults), standardUserDefaults];
+        let key = NSString::from_str("AppleActionOnDoubleClick");
+        msg_send![&*defaults, stringForKey: &*key]
+    };
+    let action = action.map(|a| a.to_string()).unwrap_or_default();
+    unsafe {
+        match action.as_str() {
+            "None" => {}
+            "Minimize" => {
+                let _: () = msg_send![ns_window, miniaturize: None::<&AnyObject>];
+            }
+            // "Maximize" / "Fill" / nenastaveno
+            _ => {
+                let _: () = msg_send![ns_window, zoom: None::<&AnyObject>];
+            }
+        }
+    }
+}
+
 /// Linux: myš nad plochou Serva chodí přímo z GTK (souřadnice v logických px plochy).
 #[cfg(target_os = "linux")]
 fn connect_linux_pointer(area: &gtk::DrawingArea, queue: Rc<RefCell<Vec<Pointer>>>, proxy: EventLoopProxy<UserEvent>) {
@@ -2951,6 +3028,8 @@ fn main() -> wry::Result<()> {
     };
     #[cfg(not(target_os = "linux"))]
     let ui = ui.build_as_child(&window)?;
+    #[cfg(target_os = "macos")]
+    mac_autoresize(&ui, false);
 
     // --- vlastní engine Servo
     let content = LRect { x: 0.0, y: UI_HEIGHT, w: size.width, h: (size.height - UI_HEIGHT).max(1.0) };
@@ -3037,6 +3116,11 @@ fn main() -> wry::Result<()> {
         update: None,
         closed: Vec::new(),
         last_private: None,
+        relayout_at: Vec::new(),
+        #[cfg(target_os = "macos")]
+        native_fs: false,
+        #[cfg(target_os = "macos")]
+        last_title_click: None,
         #[cfg(target_os = "linux")]
         fixed,
         #[cfg(target_os = "macos")]
@@ -3099,9 +3183,27 @@ fn main() -> wry::Result<()> {
                             servo.set_scale(scale, &views);
                         }
                     }
+                    #[cfg(target_os = "macos")]
+                    {
+                        // celá obrazovka skončila zeleným tlačítkem / menu (ne přes F11) → vrátit lištu
+                        let native = browser.window.fullscreen().is_some();
+                        if browser.native_fs && !native && browser.fullscreen {
+                            browser.toggle_fullscreen();
+                        }
+                        browser.native_fs = native;
+                    }
                     browser.layout();
                     // ikona maximalizovat / obnovit v liště
                     browser.push_state();
+                    let now = Instant::now();
+                    browser.relayout_at = vec![now + Duration::from_millis(150), now + Duration::from_millis(600)];
+                    // macOS: při tažení za okraj neběží hlavní smyčka (MainEventsCleared) →
+                    // Servo přepočítat a vykreslit hned, jinak se stránka natahuje a poskakuje
+                    #[cfg(target_os = "macos")]
+                    if browser.servo.is_some() {
+                        keep = browser.servo_events();
+                        browser.paint();
+                    }
                 }
                 WindowEvent::ModifiersChanged(m) => browser.mods = m,
                 WindowEvent::CursorMoved { position, .. } => {
@@ -3147,6 +3249,13 @@ fn main() -> wry::Result<()> {
             }
             Event::UserEvent(ev) => keep = browser.handle(ev),
             Event::MainEventsCleared => {
+                // dorovnání rozvržení po změně velikosti okna
+                if browser.relayout_at.first().is_some_and(|t| Instant::now() >= *t) {
+                    let now = Instant::now();
+                    browser.relayout_at.retain(|t| *t > now);
+                    browser.layout();
+                    browser.push_state();
+                }
                 // Linux: myš z GTK plochy
                 let pointers: Vec<Pointer> = std::mem::take(&mut *browser.pointer_queue.borrow_mut());
                 if pointers.iter().any(|p| !matches!(p, Pointer::Move(..) | Pointer::Leave)) {

@@ -517,7 +517,8 @@
     if (d) { e.preventDefault(); send('win_resize', { dir: d }); return; }
     if (isDragArea(e.target)) {
       e.preventDefault();
-      if (e.detail === 2) send('win_max'); else send('win_drag');
+      // macOS: dvojklik pozná Ferrox sám (tažení okna spolkne druhý klik)
+      if (e.detail === 2 && state && state.platform !== 'mac') send('win_max'); else send('win_drag');
     }
   }, true);
 
@@ -730,7 +731,8 @@
   // klávesnice patří liště (ne stránce v Servu)
   addEventListener('focusin', () => send('uifocus'));
   addEventListener('mousedown', () => send('uifocus'));
-  tabsEl.addEventListener('dblclick', (e) => { if (e.target === tabsEl) send('newtab'); });
+  // (macOS: dvojklik na prázdnou lištu = zvětšit okno podle systému, ne nová karta)
+  tabsEl.addEventListener('dblclick', (e) => { if (e.target === tabsEl && !(state && state.platform === 'mac')) send('newtab'); });
   addEventListener('resize', () => state && renderTabs(state.tabs));
 
   // zkratky, když je fokus v liště

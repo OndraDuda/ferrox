@@ -154,7 +154,7 @@ mod imp {
 mod imp {
     use super::*;
     use objc2::{MainThreadMarker, rc::Retained};
-    use objc2_app_kit::{NSView, NSWindowOrderingMode};
+    use objc2_app_kit::{NSAutoresizingMaskOptions, NSView, NSWindowOrderingMode};
     use objc2_foundation::{NSPoint, NSRect, NSSize};
     use raw_window_handle::{AppKitDisplayHandle, AppKitWindowHandle};
     use std::ptr::NonNull;
@@ -175,6 +175,15 @@ mod imp {
         #[allow(unused_unsafe)]
         let view = unsafe { NSView::initWithFrame(mtm.alloc(), frame_for(&parent, rect)) };
         view.setWantsLayer(true);
+        // Při tažení za okraj okna ať plocha roste s oknem hned (horní okraj pod lištou zůstane
+        // na místě); přesnou velikost pak nastaví `set_rect`. Bez toho plocha zůstala přilepená
+        // k levému dolnímu rohu a stránka poskakovala / byla posunutá, než doběhlo rozvržení.
+        #[allow(unused_unsafe)]
+        unsafe {
+            view.setAutoresizingMask(
+                NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+            )
+        };
         // pod všechny ostatní podřízené view (lišta a webview systémového enginu)
         #[allow(unused_unsafe)]
         unsafe {
