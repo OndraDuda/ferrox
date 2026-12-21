@@ -3,6 +3,22 @@
 Nejnovější verze je nahoře. Text pod nadpisem verze se ukáže v Nastavení → Aktualizace
 a jako popis vydání na GitHubu (OndraDuda/ferrox-releases).
 
+## 0.6.0
+- Okno přes Tor (Alt+Shift+N, pravým tlačítkem na ikonu anonymního okna, nebo Nastavení → Soukromí): anonymní okno, které posílá veškerý provoz přes síť Tor. Tor je přímo ve Ferroxu (Arti, napsaný v Rustu), nic se neinstaluje; fungují i adresy .onion
+- Okno přes Tor hlídá úniky: adresy se překládají až v Toru, WebRTC neprozradí IP, ikony webů se nestahují a nic se neukládá. Stav připojení ukazuje odznak „Tor“ v liště, na nové kartě je odkaz na ověření připojení
+- Nový, klidnější vzhled: písmo Geist, tmavě šedé plochy, pilulková tlačítka a jeden modrý akcent místo oranžových přechodů a září – lišta, nová karta, Historie, Stažené, Hesla, Štíty, Nastavení, hledání na stránce i rozbalovací nabídky
+- Karty jdou přetáhnout myší na jiné místo v liště; kartu vytaženou dolů do stránky (nebo nad okno) Ferrox otevře v novém okně
+- Prostřední tlačítko nebo Ctrl+klik na odkaz otevře novou kartu na pozadí hned vedle té aktuální (Ctrl+Shift+klik rovnou do ní přepne) – nově i v Servu
+- Kolečko myši nad kartami přepíná karty
+- Gesta myší na Windows: podržet pravé tlačítko a táhnout ← zpět, → vpřed, ↑ nová karta, ↓ obnovit (krátký pravý klik dál otevře obvyklou nabídku)
+- Nastavení: přehled ovládání myší
+- Čtečka článků (F9 nebo ikona v adresním řádku): jen text článku bez reklam a menu, větší/menší písmo, světlý i tmavý vzhled a odhad doby čtení
+- Nová karta ukazuje „Často navštěvované“ weby za poslední měsíc (bez těch, co už máš v záložkách; v anonymním okně nic)
+- Prostřední tlačítko na Obnovit zdvojí kartu
+- Tisk stránky (Ctrl+P) v systémovém enginu
+- Nastavení: nová karta Soukromí s rychlým otevřením anonymního okna a okna přes Tor
+- Okno přes Tor na macOS potřebuje macOS 14 nebo novější
+
 ## 0.5.5
 - Servo: ikony jsou zase vidět – mikrofon, Lens a klávesnice ve vyhledávání Googlu, šipky u „Související otázky“ a další ikony, které dřív vycházely černé (na tmavém webu neviditelné)
 - Servo: Google ukazuje i pravý panel se zdroji u „Přehledu od AI“ a rozložení karet výsledků sedí (container queries na vnitřních prvcích)
