@@ -80,3 +80,8 @@ opt-level = 3
 lto = "thin"
 codegen-units = 4
 strip = true
+
+# Tor (Arti) zapíná v derive_more funkci "full" včetně derive PartialEq/Eq, které pak ve webrenderu
+# (Servo) přebijí vestavěný PartialEq → upravená kopie derive_more bez "eq" ve "full".
+[patch.crates-io]
+derive_more = { path = "patches/derive_more" }
