@@ -5,117 +5,129 @@
 <title>Ferrox</title>
 <style>/*FONTS*/</style>
 <style>
+  /* Interní stránky: černý podklad, tmavě šedé karty, pilulky, jeden modrý akcent, písmo Geist. */
   :root {
-    --font: "DM Sans", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
-    --font-display: "Space Grotesk", "Segoe UI", system-ui, sans-serif;
-    --bg: #0b0b0f;
-    --panel: rgba(255, 255, 255, .035);
-    --panel-2: rgba(255, 255, 255, .06);
-    --line: rgba(255, 255, 255, .08);
-    --line-2: rgba(255, 255, 255, .14);
-    --text: #f2f0ee;
-    --muted: #9c99a4;
-    --dim: #66636e;
-    --acc: #ff6a3d;
-    --acc-soft: #ffa070;
-    --acc-rgb: 255, 106, 61;
-    --ok: #4ade80;
-    --bad: #f87171;
+    --font: "Geist", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+    --mono: "Geist Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+    --bg: #000000;
+    --surface: #161618;
+    --raised: #232326;
+    --line: #2c2c30;
+    --control: #45454c;
+    --text: #f5f5f7;
+    --muted: #aeaeb5;
+    --dim: #8d8d95;
+    --acc: #4a9bff;
+    --acc-deep: #2f86f5;
+    --acc-rgb: 74, 155, 255;
+    --ok: #32d583;
+    --warn: #ffb020;
+    --bad: #ff5a52;
+    --shadow-card: 0 1px 2px rgba(0, 0, 0, .4);
     color-scheme: dark;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html { background: var(--bg); }
-  body {
-    min-height: 100vh; color: var(--text); font: 15px/1.55 var(--font);
-    background:
-      radial-gradient(900px 320px at 8% -120px, rgba(var(--acc-rgb), .16), transparent 70%),
-      radial-gradient(700px 300px at 100% 0, rgba(124, 92, 255, .10), transparent 70%),
-      var(--bg);
-  }
+  body { min-height: 100vh; color: var(--text); font: 15px/1.6 var(--font); letter-spacing: -.006em; background: var(--bg); -webkit-font-smoothing: antialiased; }
   a { color: inherit; }
   button, input, select { font: inherit; color: inherit; }
-  ::selection { background: var(--acc); color: #1a0a04; }
+  ::selection { background: rgba(var(--acc-rgb), .45); color: #fff; }
+  a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
 
-  .wrap { max-width: 980px; margin: 0 auto; padding: 28px 28px 60px; }
-  header { display: flex; align-items: center; gap: 14px; margin-bottom: 26px; }
-  header .mark { width: 34px; height: 34px; filter: drop-shadow(0 6px 16px rgba(var(--acc-rgb), .5)); }
-  header h1 { font: 700 26px var(--font-display); letter-spacing: -.02em; }
+  .wrap { max-width: 980px; margin: 0 auto; padding: 28px 28px 64px; }
+  header { display: flex; align-items: center; gap: 14px; margin-bottom: 28px; flex-wrap: wrap; }
+  header .mark { width: 32px; height: 32px; }
+  header h1 { font-weight: 650; font-size: 26px; letter-spacing: -.035em; line-height: 1.1; }
   header .sub { color: var(--muted); font-size: 13.5px; }
-  nav.tabs { margin-left: auto; display: flex; gap: 4px; padding: 4px; border-radius: 12px; background: var(--panel); border: 1px solid var(--line); }
+  nav.tabs { margin-left: auto; display: flex; gap: 2px; padding: 4px; border-radius: 999px; background: var(--surface); box-shadow: var(--shadow-card); }
   nav.tabs a {
-    padding: 6px 12px; border-radius: 8px; text-decoration: none; color: var(--muted); font-size: 13.5px; font-weight: 500;
+    padding: 6px 14px; border-radius: 999px; text-decoration: none; color: var(--muted); font-size: 13.5px; font-weight: 500;
+    transition: color .15s, background .15s;
   }
-  nav.tabs a:hover { color: var(--text); background: var(--panel-2); }
-  nav.tabs a.on { color: #1a0a04; background: linear-gradient(135deg, var(--acc-soft), var(--acc)); }
+  nav.tabs a:hover { color: var(--text); }
+  nav.tabs a.on { color: var(--text); background: var(--raised); }
 
   .card {
-    background: var(--panel); border: 1px solid var(--line); border-radius: 18px; padding: 20px 22px; margin-bottom: 16px;
+    background: var(--surface); border-radius: 20px; padding: 20px 22px; margin-bottom: 14px; box-shadow: var(--shadow-card);
   }
-  .card h2 { font: 600 16px var(--font-display); margin-bottom: 12px; display: flex; align-items: center; gap: 10px; }
+  .card h2 { font-weight: 650; font-size: 16px; letter-spacing: -.02em; margin-bottom: 12px; display: flex; align-items: center; gap: 10px; }
   .card h2 .grow { flex: 1; }
   .muted { color: var(--muted); }
   .dim { color: var(--dim); }
   .small { font-size: 13px; }
 
   .btn {
-    display: inline-flex; align-items: center; gap: 7px; padding: 7px 13px; border-radius: 10px; cursor: pointer;
-    background: var(--panel-2); border: 1px solid var(--line-2); font-size: 13.5px; font-weight: 500;
+    display: inline-flex; align-items: center; gap: 7px; height: 34px; padding: 0 14px; border-radius: 999px; cursor: pointer;
+    background: none; border: 1px solid var(--control); font-size: 13.5px; font-weight: 500; text-decoration: none; white-space: nowrap; flex: none;
+    transition: background .15s, border-color .15s, transform .15s;
   }
-  .btn:hover { border-color: rgba(var(--acc-rgb), .5); background: rgba(var(--acc-rgb), .1); }
-  .btn.danger:hover { border-color: rgba(248, 113, 113, .6); background: rgba(248, 113, 113, .12); }
-  .btn.primary { background: linear-gradient(135deg, var(--acc-soft), var(--acc)); color: #1a0a04; border: 0; }
-  .icon-btn { width: 30px; height: 30px; border-radius: 8px; border: 0; background: none; cursor: pointer; color: var(--dim); display: grid; place-items: center; }
-  .icon-btn:hover { background: var(--panel-2); color: var(--text); }
+  .btn:hover { background: var(--raised); }
+  .btn:active { transform: scale(.97); }
+  .btn.danger:hover { border-color: rgba(255, 90, 82, .55); background: rgba(255, 90, 82, .1); color: #ff7b74; }
+  .btn.primary { background: var(--text); color: var(--bg); border-color: var(--text); font-weight: 600; }
+  .btn.primary:hover { background: #fff; }
+  .icon-btn { width: 30px; height: 30px; border-radius: 999px; border: 0; background: none; cursor: pointer; color: var(--dim); display: grid; place-items: center; transition: background .15s, color .15s; }
+  .icon-btn:hover { background: var(--raised); color: var(--text); }
 
   .search {
-    width: 100%; padding: 11px 14px; border-radius: 12px; outline: 0;
-    background: rgba(255, 255, 255, .05); border: 1px solid var(--line);
+    width: 100%; height: 42px; padding: 0 16px; border-radius: 999px; outline: 0;
+    background: var(--surface); border: 1px solid var(--line); box-shadow: var(--shadow-card);
+    transition: border-color .15s, box-shadow .15s;
   }
-  .search:focus { border-color: rgba(var(--acc-rgb), .6); box-shadow: 0 0 0 3px rgba(var(--acc-rgb), .15); }
+  .card .search { background: var(--bg); box-shadow: none; }
+  .search::placeholder { color: var(--dim); }
+  .search:hover { border-color: var(--control); }
+  .search:focus { border-color: var(--acc); box-shadow: 0 0 0 4px rgba(var(--acc-rgb), .16); }
+  .search:focus-visible { outline: 0; }
 
   /* seznamy */
-  .day { margin: 18px 0 6px; font-size: 12.5px; font-weight: 600; color: var(--acc-soft); text-transform: uppercase; letter-spacing: .08em; }
+  .day { margin: 20px 0 6px 10px; font-size: 13px; font-weight: 600; color: var(--muted); }
   .row { display: flex; align-items: center; gap: 12px; padding: 8px 10px; border-radius: 12px; }
-  .row:hover { background: var(--panel-2); }
+  .row:hover { background: var(--raised); }
   .row .time { width: 46px; flex: none; color: var(--dim); font-size: 13px; font-variant-numeric: tabular-nums; }
-  .row .fav { width: 18px; height: 18px; flex: none; border-radius: 5px; background: rgba(255, 255, 255, .08); display: grid; place-items: center; font-size: 10px; font-weight: 700; overflow: hidden; }
+  .row .fav { width: 20px; height: 20px; flex: none; border-radius: 6px; background: var(--raised); color: var(--muted); display: grid; place-items: center; font-size: 10px; font-weight: 650; overflow: hidden; }
+  .row:hover .fav { background: var(--control); }
   .row .fav img { width: 18px; height: 18px; }
   .row .main { flex: 1; min-width: 0; }
   .row .t { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .keys { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 2px 18px; }
-  .keys div { display: flex; justify-content: space-between; gap: 12px; padding: 7px 4px; border-bottom: 1px solid rgba(255,255,255,.05); font-size: 13.5px; }
-  .keys kbd { font: 600 12px/1 ui-monospace, SFMono-Regular, Consolas, monospace; padding: 4px 7px; border-radius: 6px;
-    background: rgba(255,255,255,.07); border: 1px solid rgba(255,255,255,.1); color: #fff; white-space: nowrap; }
+  .keys { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 0 22px; }
+  .keys div { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 8px 2px; border-bottom: 1px solid var(--line); font-size: 13.5px; }
+  .keys kbd { font: 500 12.5px/1 var(--font); padding: 5px 8px; border-radius: 7px; flex: none;
+    background: var(--raised); color: var(--text); white-space: nowrap; }
   .row .u { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--dim); font-size: 12.5px; }
   .row a { text-decoration: none; }
-  .row .acts { display: flex; gap: 4px; opacity: 0; }
-  .row:hover .acts { opacity: 1; }
+  .row .acts { display: flex; gap: 4px; opacity: 0; transition: opacity .15s; }
+  .row:hover .acts, .row:focus-within .acts { opacity: 1; }
 
-  .bar { height: 6px; border-radius: 6px; background: rgba(255, 255, 255, .07); overflow: hidden; margin-top: 6px; }
-  .bar i { display: block; height: 100%; border-radius: 6px; background: linear-gradient(90deg, var(--acc-soft), var(--acc)); }
-  .state { font-size: 12.5px; font-weight: 600; padding: 2px 8px; border-radius: 999px; }
-  .state.done { color: var(--ok); background: rgba(74, 222, 128, .1); }
-  .state.failed { color: var(--bad); background: rgba(248, 113, 113, .1); }
-  .state.running { color: var(--acc-soft); background: rgba(var(--acc-rgb), .12); }
+  .bar { height: 6px; border-radius: 6px; background: var(--raised); overflow: hidden; margin-top: 6px; }
+  .bar i { display: block; height: 100%; border-radius: 6px; background: var(--acc); }
+  .state { font-size: 12.5px; font-weight: 600; padding: 2px 9px; border-radius: 999px; }
+  .state.done { color: var(--ok); background: rgba(50, 213, 131, .12); }
+  .state.failed { color: var(--bad); background: rgba(255, 90, 82, .12); }
+  .state.running { color: var(--acc); background: rgba(var(--acc-rgb), .12); }
 
-  .big { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px; margin-bottom: 16px; }
+  .big { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px; margin-bottom: 14px; }
   .big .card { margin: 0; }
-  .big b { display: block; font: 700 34px var(--font-display); letter-spacing: -.02em; }
+  .big b { display: block; font-weight: 650; font-size: 34px; letter-spacing: -.035em; font-variant-numeric: tabular-nums; }
 
-  .opt { display: flex; align-items: center; gap: 14px; padding: 12px 0; border-top: 1px solid var(--line); }
+  .opt { display: flex; align-items: center; gap: 14px; padding: 13px 0; border-top: 1px solid var(--line); }
   .opt:first-of-type { border-top: 0; }
   .opt .main { flex: 1; }
-  .seg { display: flex; gap: 4px; padding: 4px; border-radius: 12px; background: rgba(0, 0, 0, .25); border: 1px solid var(--line); }
-  .seg button { padding: 6px 12px; border-radius: 8px; border: 0; background: none; cursor: pointer; color: var(--muted); font-size: 13.5px; }
-  .seg button.on { color: #1a0a04; background: linear-gradient(135deg, var(--acc-soft), var(--acc)); font-weight: 600; }
-  .switch { width: 44px; height: 26px; border-radius: 999px; border: 0; cursor: pointer; position: relative; background: rgba(255, 255, 255, .14); flex: none; }
-  .switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%; background: #fff; transition: left .2s; }
+  .seg { display: flex; gap: 2px; padding: 3px; border-radius: 999px; background: var(--raised); }
+  .seg button { padding: 5px 13px; border-radius: 999px; border: 0; background: none; cursor: pointer; color: var(--muted); font-size: 13.5px; transition: color .15s, background .15s; }
+  .seg button:hover { color: var(--text); }
+  .seg button.on { color: var(--text); background: var(--control); font-weight: 600; box-shadow: 0 1px 2px rgba(0, 0, 0, .4); }
+  .switch { width: 44px; height: 26px; border-radius: 999px; border: 0; cursor: pointer; position: relative; background: var(--control); flex: none; transition: background .2s; }
+  .switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%; background: #fff; transition: left .2s cubic-bezier(.22, 1, .36, 1); box-shadow: 0 1px 2px rgba(0, 0, 0, .35); }
   .switch.on { background: var(--acc); }
   .switch.on::after { left: 21px; }
-  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 6px 4px 11px; border-radius: 999px; background: var(--panel-2); border: 1px solid var(--line); margin: 3px; font-size: 13px; }
-  .empty { padding: 30px; text-align: center; color: var(--muted); border: 1px dashed var(--line-2); border-radius: 16px; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 6px 4px 11px; border-radius: 999px; background: var(--raised); margin: 3px; font-size: 13px; }
+  .empty { padding: 30px; text-align: center; color: var(--muted); border: 1px dashed var(--control); border-radius: 20px; }
   svg.i { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-  code { font-family: ui-monospace, "JetBrains Mono", monospace; font-size: 12.5px; color: var(--acc-soft); }
+  code { font-family: var(--mono); font-size: 12.5px; color: var(--muted); background: var(--raised); padding: 1px 6px; border-radius: 6px; }
+  .note { margin: 0 0 16px; padding: 12px 16px; border-radius: 16px; background: var(--surface); color: var(--muted); font-size: 13.5px; line-height: 1.5; box-shadow: var(--shadow-card); }
+  .note b { color: var(--text); font-weight: 600; }
+  @media (prefers-reduced-motion: reduce) { *, ::before, ::after { transition-duration: .001ms !important; } }
 </style>
 </head>
 <body>
@@ -134,8 +146,8 @@
       <a href="nastaveni" data-p="nastaveni">Nastavení</a>
     </nav>
   </header>
-  <div id="privnote" style="display:none;margin:0 0 16px;padding:12px 16px;border-radius:14px;background:rgba(124,92,255,.1);border:1px solid rgba(167,139,250,.28);color:#d9d2ee;font-size:13.5px;line-height:1.5">
-    <b style="color:#fff">Anonymní okno</b> · změny nastavení, záložek a hesel se tady neuloží. Uprav je v běžném okně Ferroxu.
+  <div id="privnote" class="note" style="display:none">
+    <b id="privkind">Anonymní okno</b> · změny nastavení, záložek a hesel se tady neuloží. Uprav je v běžném okně Ferroxu.
   </div>
   <main id="app"></main>
 </div>
@@ -161,7 +173,9 @@
   const ENGINE = /*ENGINE*/"servo";
   const TOKEN = /*TOKEN*/"";
   const PRIVATE = /*PRIVATE*/false;
+  const TOR = /*TOR*/false;
   if (PRIVATE) document.getElementById('privnote').style.display = 'block';
+  if (TOR) document.getElementById('privkind').textContent = 'Okno přes Tor';
 
   const $app = document.getElementById('app');
   // odpověď Ferroxu na „zobrazit heslo“ (volá ji Rust jen do této interní stránky)
@@ -483,6 +497,16 @@
           el('div', { class: 'muted small' }, 'Po spuštění Ferroxu se znovu otevřou karty z minula – i po pádu nebo vypnutí počítače. Anonymní okna se nikdy neukládají.')),
         sw(!!DATA.restoreTabs, (on) => api('set_restore_tabs', { on })))));
 
+    $app.append(el('div', { class: 'card' }, el('h2', {}, 'Soukromí'),
+      el('div', { class: 'opt' },
+        el('div', { class: 'main' }, el('div', {}, 'Anonymní okno'),
+          el('div', { class: 'muted small' }, 'Historie, cookies a přihlášení se neukládají a po zavření okna zmizí.')),
+        el('button', { class: 'btn', onclick: () => api('private_window') }, 'Otevřít')),
+      el('div', { class: 'opt' },
+        el('div', { class: 'main' }, el('div', {}, 'Okno přes Tor'),
+          el('div', { class: 'muted small' }, 'Anonymní okno, které posílá provoz přes síť Tor – weby ani poskytovatel internetu nevidí, kdo jsi. Je pomalejší a otevře i adresy .onion. Tor je přímo ve Ferroxu, nic se neinstaluje.')),
+        el('button', { class: 'btn', onclick: () => api('tor_window') }, 'Otevřít'))));
+
     $app.append(el('div', { class: 'card' }, el('h2', {}, 'Vzhled webů'),
       el('div', { class: 'opt' },
         el('div', { class: 'main' }, el('div', {}, 'Tmavý režim webů'),
@@ -582,18 +606,33 @@
     const C = mac ? '⌘' : 'Ctrl';
     const KEYS = [
       ['Nová karta', C + '+T'], ['Zavřít kartu', C + '+W'], ['Znovu otevřít zavřenou kartu', C + '+Shift+T'],
-      ['Nové anonymní okno', C + '+Shift+N'], ['Další / předchozí karta', C + '+Tab / ' + C + '+Shift+Tab'],
+      ['Nové anonymní okno', C + '+Shift+N'], ['Okno přes Tor', (mac ? '⌥' : 'Alt') + '+Shift+N'], ['Další / předchozí karta', C + '+Tab / ' + C + '+Shift+Tab'],
       ['Karta podle pořadí', C + '+1 … 9 (i ' + C + '+ě, š, č…)'], ['Najít na stránce', C + '+F'],
       ['Další / předchozí výsledek', 'Enter / Shift+Enter, F3'], ['Adresní řádek', C + '+L'],
       ['Obnovit stránku', 'F5 / ' + C + '+R'], ['Záložka', C + '+D'], ['Historie', C + '+H'], ['Stažené', C + '+J'],
       ['Přiblížit / oddálit / 100 %', C + '+ + / − / 0'], ['Zpět / vpřed', 'Alt+← / Alt+→'],
-      ['Celá obrazovka', 'F11'], ['Nástroje pro vývojáře', 'F12'],
+      ['Čtečka článků', 'F9'], ['Tisk', C + '+P'], ['Celá obrazovka', 'F11'], ['Nástroje pro vývojáře', 'F12'],
     ];
     $app.append(el('div', { class: 'card' }, el('h2', {}, 'Klávesové zkratky'),
       el('div', { class: 'keys' }, ...KEYS.map(([what, key]) => el('div', {}, el('span', {}, what), el('kbd', {}, key))))));
 
+    const MOUSE = [
+      ['Odkaz do nové karty na pozadí', 'Prostřední tlačítko / ' + C + '+klik'],
+      ['Odkaz do nové karty a přepnout', C + '+Shift+klik'],
+      ['Přesunout kartu', 'Táhnout kartu v liště'],
+      ['Karta do nového okna', 'Vytáhnout kartu dolů do stránky'],
+      ['Přepnout kartu', 'Kolečko nad kartami'],
+      ['Zavřít kartu', 'Prostřední tlačítko na kartě'],
+      ['Zdvojit kartu', 'Prostředním na tlačítko Obnovit'],
+      ['Zpět / vpřed', 'Boční tlačítka myši'],
+      ['Okno přes Tor', 'Pravým na ikonu anonymního okna'],
+    ];
+    if (!mac && /Win/.test(navigator.platform || '')) MOUSE.push(['Gesta: zpět / vpřed / nová karta / obnovit', 'Pravé tlačítko + tah ← → ↑ ↓']);
+    $app.append(el('div', { class: 'card' }, el('h2', {}, 'Myš'),
+      el('div', { class: 'keys' }, ...MOUSE.map(([what, key]) => el('div', {}, el('span', {}, what), el('kbd', {}, key))))));
+
     $app.append(el('div', { class: 'card' }, el('h2', {}, 'O aplikaci'),
-      el('div', { class: 'muted small', html: `Ferrox ${DATA.version} · engine <b>Servo</b> (Rust, MPL 2.0) · štíty <b>adblock-rust</b> (Brave)<br>Data: <code></code>` }),
+      el('div', { class: 'muted small', html: `Ferrox ${DATA.version} · engine <b>Servo</b> (Rust, MPL 2.0) · štíty <b>adblock-rust</b> (Brave) · Tor <b>Arti</b> (Tor Project)<br>Data: <code></code>` }),
       el('div', { style: 'margin-top:12px;display:flex;gap:8px' },
         el('button', { class: 'btn', html: ICON.folder + 'Otevřít složku s daty', onclick: () => api('open_data_dir') }),
         el('a', { class: 'btn', href: 'https://dudaondrej.eu' }, 'dudaondrej.eu'))));

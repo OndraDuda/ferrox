@@ -171,16 +171,49 @@ fn js(value: &serde_json::Value) -> String {
     value.to_string().replace("</", "<\\/").replace("<!--", "<\\!--")
 }
 
+/// Nejčastěji navštěvované weby za posledních 30 dní (pro Novou kartu) – bez těch, co už jsou
+/// v záložkách. V anonymním okně a v okně přes Tor nic (nová karta tam historii neukazuje).
+fn top_sites(data: &Data) -> Vec<serde_json::Value> {
+    if crate::store::is_private() {
+        return Vec::new();
+    }
+    let since = crate::store::now().saturating_sub(30 * 24 * 3600);
+    let marked: std::collections::HashSet<String> = data.settings.bookmarks.iter().map(|b| host_of(&b.url)).collect();
+    // host → (počet návštěv, poslední návštěva)
+    let mut by_host: std::collections::HashMap<String, (u32, u64)> = std::collections::HashMap::new();
+    for h in &data.history {
+        if h.time < since || !(h.url.starts_with("https://") || h.url.starts_with("http://")) {
+            continue;
+        }
+        let host = host_of(&h.url);
+        if host.is_empty() || marked.contains(&host) {
+            continue;
+        }
+        let e = by_host.entry(host).or_insert((0, 0));
+        e.0 += 1;
+        e.1 = e.1.max(h.time);
+    }
+    let mut list: Vec<_> = by_host.into_iter().filter(|(_, v)| v.0 >= 2).collect();
+    list.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(b.1.1.cmp(&a.1.1)));
+    list.into_iter()
+        .take(8)
+        // název stránky bývá dlouhý („Článek – Web“) → stačí doména
+        .map(|(host, _)| json!({ "url": format!("https://{host}/"), "title": host }))
+        .collect()
+}
+
 /// Vygeneruje HTML interní stránky.
 pub fn render(page: &str, data: &Data, total_blocked: u64, engine: EngineKind) -> String {
     match page {
         "newtab" => NEWTAB_HTML
             .replace("/*BOOKMARKS*/[]", &js(&json!(data.settings.bookmarks)))
+            .replace("/*TOP*/[]", &js(&json!(top_sites(data))))
             .replace("/*TOTAL*/0", &total_blocked.to_string())
             .replace("/*SEARCH*/\"https://www.google.com/search?q=\"", &js(&json!(data.search_url())))
             .replace("/*ENGINE*/\"servo\"", &js(&json!(engine)))
             .replace("/*TOKEN*/\"\"", &js(&json!(api_token())))
             .replace("/*PRIVATE*/false", if crate::store::is_private() { "true" } else { "false" })
+            .replace("/*TOR*/false", if crate::tor::enabled() { "true" } else { "false" })
             .replacen("/*FONTS*/", FONTS_CSS, 1),
         _ => {
             let payload = page_data(page, data, total_blocked);
@@ -190,6 +223,7 @@ pub fn render(page: &str, data: &Data, total_blocked: u64, engine: EngineKind) -
                 .replace("/*ENGINE*/\"servo\"", &js(&json!(engine)))
                 .replace("/*TOKEN*/\"\"", &js(&json!(api_token())))
                 .replace("/*PRIVATE*/false", if crate::store::is_private() { "true" } else { "false" })
+            .replace("/*TOR*/false", if crate::tor::enabled() { "true" } else { "false" })
                 .replacen("/*FONTS*/", FONTS_CSS, 1)
         }
     }

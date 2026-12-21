@@ -38,18 +38,18 @@
   root.innerHTML = `<style>
     #__ferrox_menu .m {
       position: fixed !important; min-width: 180px; max-width: 420px; max-height: 70vh; overflow: auto;
-      padding: 5px !important; margin: 0 !important; border-radius: 12px !important; box-sizing: border-box !important;
-      background: #1a1a21 !important; border: 1px solid rgba(255,255,255,.12) !important; color: #f2f0ee !important;
-      font: 500 13.5px/1.3 "Segoe UI", system-ui, -apple-system, sans-serif !important; text-align: left !important;
+      padding: 5px !important; margin: 0 !important; border-radius: 14px !important; box-sizing: border-box !important;
+      background: #232326 !important; border: 1px solid #2c2c30 !important; color: #f5f5f7 !important;
+      font: 500 13.5px/1.3 "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif !important; text-align: left !important;
       box-shadow: 0 18px 50px -12px rgba(0,0,0,.75), 0 0 0 1px rgba(0,0,0,.4) !important;
     }
-    #__ferrox_menu .i { display: block !important; padding: 7px 12px !important; margin: 0 !important; border-radius: 8px; cursor: default; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #f2f0ee !important; background: none; }
-    #__ferrox_menu .i.sel { color: #ffa070 !important; }
+    #__ferrox_menu .i { display: block !important; padding: 7px 12px !important; margin: 0 !important; border-radius: 8px; cursor: default; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #f5f5f7 !important; background: none; }
+    #__ferrox_menu .i.sel { color: #4a9bff !important; }
     #__ferrox_menu .i.sel::before { content: "✓ "; }
-    #__ferrox_menu .i.hot { background: #ff6a3d !important; color: #1a0a04 !important; }
-    #__ferrox_menu .i.dis { color: #66636e !important; }
-    #__ferrox_menu .g { display: block !important; padding: 8px 12px 3px !important; font-size: 11.5px !important; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: #9c99a4 !important; }
-    #__ferrox_menu .s { display: block !important; height: 1px !important; margin: 5px 6px !important; background: rgba(255,255,255,.1) !important; }
+    #__ferrox_menu .i.hot { background: #4a9bff !important; color: #fff !important; }
+    #__ferrox_menu .i.dis { color: #6b6b73 !important; }
+    #__ferrox_menu .g { display: block !important; padding: 8px 12px 3px !important; font-size: 12px !important; font-weight: 600; color: #8d8d95 !important; }
+    #__ferrox_menu .s { display: block !important; height: 1px !important; margin: 5px 6px !important; background: #2c2c30 !important; }
   </style><div class="m" role="listbox"></div>`;
   const menu = root.querySelector('.m');
 

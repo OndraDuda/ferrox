@@ -21,6 +21,7 @@ mod shields;
 mod store;
 mod suggest;
 mod surface;
+mod tor;
 mod updater;
 #[cfg(windows)]
 mod win_block;
@@ -98,6 +99,8 @@ pub enum UserEvent {
     DlDone(u64, bool),
     /// na pozadí se stáhla a ověřila nová verze: (verze, cesta k instalačce)
     UpdateReady(String, PathBuf),
+    /// okno přes Tor: průběh připojování k síti Tor
+    TorStatus(tor::Status),
 }
 
 // ---------------------------------------------------------------- karty
@@ -191,6 +194,11 @@ struct Browser {
     closed: Vec<String>,
     /// kdy se naposledy otevíralo anonymní okno (ochrana proti zahlcení okny)
     last_private: Option<Instant>,
+    /// okno přes Tor: port místní SOCKS5 proxy a stav připojení k síti Tor
+    tor_port: Option<u16>,
+    tor_status: tor::Status,
+    /// karty otevřené na pozadí: (ze které karty, naposledy otevřená) – kam zařadit další
+    bg_after: Option<(u32, u32)>,
     /// plynulé posouvání kolečkem v Servu: zbývající posun (px), kde a kdy byl poslední krok
     scroll_rem: (f64, f64),
     scroll_at: (f32, f32),
@@ -347,10 +355,10 @@ impl Browser {
         let total = self.total_blocked.clone();
         let bounds = self.content_bounds();
 
+        let tor_port = self.tor_port;
         let builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
             .with_bounds(bounds)
             .with_visible(false)
-            .with_url(url)
             .with_devtools(true)
             // bez `with_clipboard(true)` – jinak by každá stránka mohla bez ptaní číst schránku
             // (např. heslo zkopírované z trezoru); Ctrl+C / Ctrl+V fungují i tak
@@ -439,6 +447,27 @@ impl Browser {
             })
         };
 
+        // okno přes Tor: veškerý provoz karty jde přes místní SOCKS5 proxy s Torem (tor.rs).
+        // macOS nastavuje proxy až na hotové kartě (viz níže), proto tam adresu načte až potom.
+        let defer_url = cfg!(target_os = "macos") && tor_port.is_some();
+        let builder = if defer_url { builder } else { builder.with_url(url) };
+        #[cfg(windows)]
+        let builder = match tor_port {
+            Some(port) => {
+                use wry::WebViewBuilderExtWindows;
+                builder.with_additional_browser_args(tor_browser_args(port))
+            }
+            None => builder,
+        };
+        #[cfg(target_os = "linux")]
+        let builder = match tor_port {
+            Some(port) => builder.with_proxy_config(wry::ProxyConfig::Socks5(wry::ProxyEndpoint {
+                host: "127.0.0.1".into(),
+                port: port.to_string(),
+            })),
+            None => builder,
+        };
+
         #[cfg(target_os = "linux")]
         let built = {
             use wry::WebViewBuilderExtUnix;
@@ -456,6 +485,15 @@ impl Browser {
         };
         #[cfg(target_os = "macos")]
         mac_autoresize(&webview, true);
+        #[cfg(target_os = "macos")]
+        if let Some(port) = tor_port {
+            // bez proxy by karta šla mimo Tor → takovou kartu raději vůbec neotevřít
+            if !mac_tor::apply(&webview, port) {
+                eprintln!("[tor] proxy pro kartu se nepodařilo nastavit");
+                return None;
+            }
+            let _ = webview.load_url(url);
+        }
 
         // tmavý / světlý vzhled webů podle Nastavení (stejně jako v Servu)
         #[cfg(windows)]
@@ -530,7 +568,20 @@ impl Browser {
 
     fn add_tab(&mut self, id: u32, view: View, url: &str, activate: bool) {
         self.shields.tab_host.borrow_mut().insert(id, host_of(url));
-        self.tabs.push(Tab {
+        // karta na pozadí (prostřední tlačítko / Ctrl+klik na odkaz) jde hned za aktuální kartu
+        // a další za ni – v pořadí, v jakém se otevíraly (jako v Chrome)
+        let at = if activate {
+            self.tabs.len()
+        } else {
+            let after = match self.bg_after {
+                Some((opener, last)) if opener == self.active => self.tabs.iter().position(|t| t.id == last),
+                _ => None,
+            }
+            .or_else(|| self.tabs.iter().position(|t| t.id == self.active));
+            self.bg_after = Some((self.active, id));
+            after.map_or(self.tabs.len(), |i| i + 1)
+        };
+        self.tabs.insert(at, Tab {
             id,
             view,
             title: if is_newtab(url) { "Nová karta".into() } else { url.into() },
@@ -701,16 +752,25 @@ impl Browser {
     }
 
     /// Nové anonymní okno = další proces Ferroxu s `--private` (vlastní okno, data jen v paměti).
-    fn open_private_window(&mut self) {
+    /// `tor` = okno přes Tor (`--tor`, viz `tor.rs`).
+    fn open_private_window(&mut self, tor: bool) {
         if self.last_private.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
             return;
         }
+        if tor && !tor_supported() {
+            self.toast("Okno přes Tor potřebuje macOS 14 nebo novější");
+            return;
+        }
         self.last_private = Some(Instant::now());
-        match spawn_private_window() {
-            Ok(()) => {}
+        match spawn_private_window(tor) {
+            Ok(()) => {
+                if tor {
+                    self.toast("Otevírám okno přes Tor…");
+                }
+            }
             Err(e) => {
                 eprintln!("[anonymní okno] {e}");
-                self.toast("Anonymní okno se nepodařilo otevřít");
+                self.toast(if tor { "Okno přes Tor se nepodařilo otevřít" } else { "Anonymní okno se nepodařilo otevřít" });
             }
         }
     }
@@ -793,9 +853,20 @@ impl Browser {
             "downloads": downloads,
             "update": self.update.as_ref().map(|(v, _)| v.clone()),
             "private": store::is_private(),
+            "tor": self.tor_port.map(|_| json!({
+                "percent": self.tor_status.percent,
+                "ready": self.tor_status.ready,
+                "problem": self.tor_status.problem,
+            })),
         });
         let _ = self.ui.evaluate_script(&format!("window.rb && rb.render({state})"));
-        let suffix = if store::is_private() { "Ferrox (anonymní okno)" } else { "Ferrox" };
+        let suffix = if self.tor_port.is_some() {
+            "Ferrox (Tor)"
+        } else if store::is_private() {
+            "Ferrox (anonymní okno)"
+        } else {
+            "Ferrox"
+        };
         self.window.set_title(&format!("{} – {suffix}", tab.title));
     }
 
@@ -1065,7 +1136,8 @@ impl Browser {
             "nexttab" => self.cycle_tab(1),
             "prevtab" => self.cycle_tab(-1),
             "reopentab" => self.reopen_closed_tab(),
-            "private" => self.open_private_window(),
+            "private" => self.open_private_window(false),
+            "tor" => self.open_private_window(true),
             // hledání na stránce – lišta žije ve stránce (content.js), tady ji jen otevřeme
             "find" | "findnext" | "findprev" => {
                 let f = match cmd {
@@ -1122,6 +1194,33 @@ impl Browser {
             "zoomin" => self.zoom(1.1),
             "zoomout" => self.zoom(1.0 / 1.1),
             "zoomreset" => self.zoom(0.0),
+            // čtečka – žije ve stránce (content.js), tady ji jen přepneme
+            "reader" => {
+                self.focus_content();
+                if let Some(Tab { view: View::System(wv), .. }) = self.active_tab() {
+                    let _ = wv.focus();
+                }
+                self.eval_in_tab(self.active, "window.__ferroxReader && window.__ferroxReader.toggle()");
+            }
+            // zdvojit kartu (prostřední tlačítko na Obnovit) – nová karta hned vedle
+            "duplicate" => {
+                let url = self.active_tab().map(|t| t.url.clone()).unwrap_or_default();
+                if !url.is_empty() && !is_newtab(&url) {
+                    let url = internal_page(&url).map_or(url, |p| format!("ferrox://{p}"));
+                    let id = self.next_id;
+                    self.new_tab(&url, false);
+                    if self.tab(id).is_some() {
+                        self.switch_tab(id);
+                    }
+                }
+            }
+            "print" => match self.active_tab().map(|t| &t.view) {
+                Some(View::System(wv)) => {
+                    let _ = wv.print();
+                }
+                Some(View::Servo(_)) => self.toast("Tisk zatím umí jen systémový engine – přepni kartu na něj (ikona vedle adresy)"),
+                None => {}
+            },
             "devtools" => match self.active_tab() {
                 Some(Tab { view: View::System(wv), .. }) => wv.open_devtools(),
                 _ => self.toast("Vývojářské nástroje jsou dostupné v systémovém enginu (tlačítko enginu vedle adresy)"),
@@ -1146,7 +1245,7 @@ impl Browser {
                 // (stránka si tak nemůže sama zapnout celou obrazovku, vypnout štíty apod.)
                 const PAGE_KEYS: &[&str] = &[
                     "newtab", "closetab", "back", "forward", "focusurl", "reload", "prevtab", "nexttab",
-                    "home", "fullscreen", "devtools", "reopentab", "private", "tab1", "tab2", "tab3", "tab4",
+                    "home", "fullscreen", "devtools", "reopentab", "private", "tor", "print", "reader", "tab1", "tab2", "tab3", "tab4",
                     "tab5", "tab6", "tab7", "tab8", "tab9",
                 ];
                 let k = msg["k"].as_str().unwrap_or("");
@@ -1164,6 +1263,26 @@ impl Browser {
                     return true;
                 }
                 return self.command(k);
+            }
+            // prostřední tlačítko / Ctrl+klik na odkaz → nová karta na pozadí
+            "opentab" => {
+                let url = msg["url"].as_str().unwrap_or("");
+                let web = url.starts_with("https://") || url.starts_with("http://");
+                if id != self.active || !web || url.len() > 8192 {
+                    return true;
+                }
+                // stejný limit jako zkratky: max. 5 za sekundu
+                let now = Instant::now();
+                let g = self.key_guard.entry(id).or_insert((now, 0));
+                if g.0.elapsed() > Duration::from_secs(1) {
+                    *g = (now, 0);
+                }
+                g.1 += 1;
+                if g.1 <= 5 {
+                    let url = url.to_string();
+                    self.new_tab(&url, msg["bg"].as_bool() == Some(false));
+                }
+                return true;
             }
             // stránka v Servu nefunguje (chybí jí funkce prohlížeče / zůstala prázdná) → systémový engine
             "servo_broken" => {
@@ -1488,6 +1607,8 @@ impl Browser {
     fn api(&mut self, tab_id: u32, msg: &Value) {
         let s = |k: &str| msg[k].as_str().unwrap_or("").to_string();
         match msg["cmd"].as_str().unwrap_or("") {
+            "tor_window" => self.open_private_window(true),
+            "private_window" => self.open_private_window(false),
             "unbookmark" => {
                 let url = s("url");
                 lock(&self.store).settings.bookmarks.retain(|b| b.url != url);
@@ -2314,6 +2435,48 @@ impl Browser {
                         let id = msg["id"].as_u64().map(|i| i as u32).unwrap_or(self.active);
                         return self.close_tab(id);
                     }
+                    // karta vytažená z lišty → vlastní okno (nový proces Ferroxu se stejnou adresou)
+                    "detachtab" => {
+                        let id = msg["id"].as_u64().unwrap_or(0) as u32;
+                        if self.tabs.len() < 2 {
+                            return true;
+                        }
+                        let Some(url) = self.tab(id).map(|t| t.url.clone()) else { return true };
+                        // interní stránky jako `ferrox://historie` (ne adresa konkrétního enginu)
+                        let url = if is_newtab(&url) || url.is_empty() {
+                            None
+                        } else if let Some(page) = internal_page(&url) {
+                            Some(format!("ferrox://{page}"))
+                        } else {
+                            Some(url)
+                        };
+                        let mode = if self.tor_port.is_some() {
+                            Some("--tor")
+                        } else if store::is_private() {
+                            Some("--private")
+                        } else {
+                            None
+                        };
+                        match spawn_window(mode, url.as_deref()) {
+                            Ok(()) => return self.close_tab(id),
+                            Err(e) => {
+                                eprintln!("[okno] {e}");
+                                self.toast("Nové okno se nepodařilo otevřít");
+                            }
+                        }
+                    }
+                    // přetažení karty na jiné místo v liště
+                    "movetab" => {
+                        let (id, to) = (msg["id"].as_u64().unwrap_or(0) as u32, msg["to"].as_u64().unwrap_or(0) as usize);
+                        if let Some(from) = self.tabs.iter().position(|t| t.id == id) {
+                            let to = to.min(self.tabs.len() - 1);
+                            if from != to {
+                                let tab = self.tabs.remove(from);
+                                self.tabs.insert(to, tab);
+                            }
+                            self.push_state();
+                        }
+                    }
                     "key" => return self.command(msg["k"].as_str().unwrap_or("")),
                     "ask" => {
                         let (id, action) = (msg["id"].as_str().unwrap_or(""), msg["action"].as_str().unwrap_or(""));
@@ -2483,6 +2646,19 @@ impl Browser {
                 self.push_state();
             }
 
+            UserEvent::TorStatus(st) => {
+                let was_ready = self.tor_status.ready;
+                let new_problem = st.problem.is_some() && st.problem != self.tor_status.problem;
+                if st.ready && !was_ready {
+                    self.toast("Připojeno k síti Tor");
+                } else if new_problem {
+                    if let Some(p) = &st.problem {
+                        self.toast(p);
+                    }
+                }
+                self.tor_status = st;
+                self.push_state();
+            }
             UserEvent::UpdateReady(version, path) => {
                 let first = self.update.as_ref().map(|(v, _)| v != &version).unwrap_or(true);
                 self.update = Some((version.clone(), path));
@@ -2537,15 +2713,25 @@ fn page_title(page: &str) -> &'static str {
     }
 }
 
-/// Spustí nový proces Ferroxu jako anonymní okno.
-fn spawn_private_window() -> std::io::Result<()> {
+/// Spustí nový proces Ferroxu jako anonymní okno (`tor` = okno přes Tor).
+fn spawn_private_window(tor: bool) -> std::io::Result<()> {
+    spawn_window(Some(if tor { "--tor" } else { "--private" }), None)
+}
+
+/// Spustí nové okno Ferroxu (`mode` = `--private` / `--tor`), volitelně rovnou s adresou.
+fn spawn_window(mode: Option<&str>, url: Option<&str>) -> std::io::Result<()> {
     // Linux AppImage: spustit znovu samotný AppImage (vnitřní soubory zmizí, až se tohle okno zavře)
     let exe = std::env::var_os("APPIMAGE")
         .map(PathBuf::from)
         .filter(|p| p.is_file())
         .map_or_else(std::env::current_exe, Ok)?;
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg("--private");
+    if let Some(mode) = mode {
+        cmd.arg(mode);
+    }
+    if let Some(url) = url {
+        cmd.arg(url);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -2553,6 +2739,85 @@ fn spawn_private_window() -> std::io::Result<()> {
         cmd.creation_flags(0x0800_0000);
     }
     cmd.spawn().map(|_| ())
+}
+
+/// Umí tenhle systém okno přes Tor? (macOS: proxy pro WebKit až od macOS 14)
+fn tor_supported() -> bool {
+    #[cfg(target_os = "macos")]
+    return mac_tor::supported();
+    #[cfg(not(target_os = "macos"))]
+    true
+}
+
+/// Windows: parametry WebView2 pro okno přes Tor. Proxy SOCKS5 (adresy překládá až Tor),
+/// zákaz vlastního DNS (žádný únik dotazů mimo Tor) a WebRTC jen přes proxy (neprozradí IP).
+#[cfg(windows)]
+fn tor_browser_args(port: u16) -> String {
+    format!(
+        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
+         --proxy-server=socks5://127.0.0.1:{port} \
+         --host-resolver-rules=\"MAP * ~NOTFOUND , EXCLUDE 127.0.0.1\" \
+         --force-webrtc-ip-handling-policy=disable_non_proxied_udp \
+         --webrtc-ip-handling-policy=disable_non_proxied_udp"
+    )
+}
+
+/// macOS 14+: proxy pro WebKit (`WKWebsiteDataStore.proxyConfigurations`). Funkce frameworku
+/// Network se hledají až za běhu, aby Ferrox dál startoval i na starších macOS.
+#[cfg(target_os = "macos")]
+mod mac_tor {
+    use objc2::{class, msg_send, rc::Retained, runtime::AnyObject, sel};
+    use std::ffi::{CString, c_char, c_void};
+
+    unsafe extern "C" {
+        fn dlopen(path: *const c_char, mode: i32) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+    type CreateHost = unsafe extern "C" fn(*const c_char, *const c_char) -> *mut AnyObject;
+    type CreateSocks = unsafe extern "C" fn(*mut AnyObject) -> *mut AnyObject;
+
+    fn syms() -> Option<(CreateHost, CreateSocks)> {
+        unsafe {
+            let h = dlopen(c"/System/Library/Frameworks/Network.framework/Network".as_ptr(), 1);
+            if h.is_null() {
+                return None;
+            }
+            let host = dlsym(h, c"nw_endpoint_create_host".as_ptr());
+            let socks = dlsym(h, c"nw_proxy_config_create_socksv5".as_ptr());
+            if host.is_null() || socks.is_null() {
+                return None;
+            }
+            Some((std::mem::transmute::<*mut c_void, CreateHost>(host), std::mem::transmute::<*mut c_void, CreateSocks>(socks)))
+        }
+    }
+
+    pub fn supported() -> bool {
+        syms().is_some()
+            && unsafe { msg_send![class!(WKWebsiteDataStore), instancesRespondToSelector: sel!(setProxyConfigurations:)] }
+    }
+
+    /// Nastaví kartě proxy. `false` = nepovedlo se (karta se pak nesmí použít).
+    pub fn apply(webview: &wry::WebView, port: u16) -> bool {
+        use wry::WebViewExtMacOS;
+        if !supported() {
+            return false;
+        }
+        let Some((create_host, create_socks)) = syms() else { return false };
+        let Ok(port) = CString::new(port.to_string()) else { return false };
+        unsafe {
+            let endpoint = create_host(c"127.0.0.1".as_ptr(), port.as_ptr());
+            let Some(endpoint) = Retained::from_raw(endpoint) else { return false };
+            let Some(config) = Retained::from_raw(create_socks(Retained::as_ptr(&endpoint) as *mut AnyObject)) else {
+                return false;
+            };
+            let wk = webview.webview();
+            let store: Option<Retained<AnyObject>> = msg_send![&*wk.configuration(), websiteDataStore];
+            let Some(store) = store else { return false };
+            let list: Retained<AnyObject> = msg_send![class!(NSArray), arrayWithObject: &*config];
+            let _: () = msg_send![&*store, setProxyConfigurations: &*list];
+            true
+        }
+    }
 }
 
 /// Složka systémového enginu pro anonymní okno (smaže se při zavření, případně při dalším startu).
@@ -2615,6 +2880,9 @@ fn shortcut(ev: &tao::event::KeyEvent, mods: ModifiersState) -> Option<&'static 
         _ => String::new(),
     };
     let shift = mods.shift_key();
+    if alt && shift && !ctrl && ev.physical_key == tao::keyboard::KeyCode::KeyN {
+        return Some("tor");
+    }
     if ctrl && !alt {
         use tao::keyboard::KeyCode as C;
         if shift && ev.physical_key == C::KeyT {
@@ -2636,6 +2904,7 @@ fn shortcut(ev: &tao::event::KeyEvent, mods: ModifiersState) -> Option<&'static 
         (_, true, false) if ch == "h" => "history",
         (_, true, false) if ch == "j" => "downloads",
         (_, true, false) if ch == "f" => "find",
+        (_, true, false) if ch == "p" => "print",
         (_, true, false) if ch == "+" || ch == "=" => "zoomin",
         (_, true, false) if ch == "-" => "zoomout",
         (_, true, false) if ch == "0" => "zoomreset",
@@ -2651,6 +2920,7 @@ fn shortcut(ev: &tao::event::KeyEvent, mods: ModifiersState) -> Option<&'static 
         (Key::F3, false, false) => {
             if mods.shift_key() { "findprev" } else { "findnext" }
         }
+        (Key::F9, false, false) => "reader",
         (Key::F11, false, false) => "fullscreen",
         (Key::F12, false, false) => "devtools",
         (Key::BrowserBack, _, _) => "back",
@@ -2786,6 +3056,10 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
 #[cfg_attr(not(windows), allow(unused_variables))]
 fn download_to(url: &str, path: &Path, mut file: std::fs::File, progress: impl Fn(u64, u64)) -> bool {
     use std::io::{Read, Write};
+    // okno přes Tor: nic nestahovat mimo Tor (stahuje jen systémový engine přes proxy)
+    if tor::enabled() {
+        return false;
+    }
     let resp = match ureq::get(url).header("User-Agent", concat!("Mozilla/5.0 Ferrox/", env!("CARGO_PKG_VERSION"))).call() {
         Ok(r) => r,
         Err(e) => {
@@ -3065,7 +3339,13 @@ fn main() -> wry::Result<()> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     // anonymní okno: `ferrox --private` (Ctrl+Shift+N)
-    let private = std::env::args().skip(1).any(|a| a == "--private" || a == "--incognito");
+    // okno přes Tor: `ferrox --tor` (Alt+Shift+N) – vždy zároveň anonymní, bez Serva
+    let tor_mode = std::env::args().skip(1).any(|a| a == "--tor");
+    if tor_mode && !tor_supported() {
+        eprintln!("[tor] okno přes Tor potřebuje macOS 14 nebo novější");
+        return Ok(());
+    }
+    let private = tor_mode || std::env::args().skip(1).any(|a| a == "--private" || a == "--incognito");
     if private {
         store::set_private();
     }
@@ -3075,8 +3355,34 @@ fn main() -> wry::Result<()> {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
+    // okno přes Tor: Tor se připojuje na pozadí, port proxy je známý hned
+    let tor_port = if tor_mode {
+        // (Mutex: proxy okna nemusí být na všech systémech Sync, zpětné volání Toru ano)
+        let p = Mutex::new(proxy.clone());
+        match tor::start(&shields::data_dir().join("tor"), move |st| {
+            if let Ok(p) = p.lock() {
+                let _ = p.send_event(UserEvent::TorStatus(st));
+            }
+        }) {
+            Ok(port) => Some(port),
+            Err(e) => {
+                // bez proxy by okno šlo mimo Tor → raději vůbec neotevřít
+                eprintln!("[tor] nepodařilo se spustit: {e}");
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+
     let builder = WindowBuilder::new()
-        .with_title(if private { "Ferrox (anonymní okno)" } else { "Ferrox" })
+        .with_title(if tor_mode {
+            "Ferrox (Tor)"
+        } else if private {
+            "Ferrox (anonymní okno)"
+        } else {
+            "Ferrox"
+        })
         .with_theme(Some(Theme::Dark))
         .with_inner_size(LogicalSize::new(1280.0, 820.0))
         .with_min_inner_size(LogicalSize::new(480.0, 320.0))
@@ -3145,7 +3451,14 @@ fn main() -> wry::Result<()> {
     // v režimu InPrivate (jako v Edge) – data se neukládají a nemusí se zakládat nový profil,
     // takže okno naskočí skoro hned (prohlížečový proces WebView2 už běží z běžného okna).
     // Linux: vlastní dočasná složka (incognito by dal každé kartě zvlášť cookies).
-    let web_dir = if private && !cfg!(windows) { private_web_dir() } else { shields::data_dir().join("WebView2") };
+    // Windows + Tor: vlastní složka WebView2 (jiné parametry prohlížeče = jiný proces WebView2).
+    let web_dir = if private && !cfg!(windows) {
+        private_web_dir()
+    } else if tor_mode {
+        shields::data_dir().join("WebView2-tor")
+    } else {
+        shields::data_dir().join("WebView2")
+    };
     let mut web_context = WebContext::new(Some(web_dir));
     let p_ui = proxy.clone();
     let p_ui_nav = proxy.clone();
@@ -3168,12 +3481,21 @@ fn main() -> wry::Result<()> {
             }
             true
         })
-        .with_background_color((13, 13, 17, 255))
+        .with_background_color((11, 11, 12, 255))
         .with_devtools(cfg!(debug_assertions))
         .with_hotkeys_zoom(false)
         .with_ipc_handler(move |req: Request<String>| {
             let _ = p_ui.send_event(UserEvent::Ui(req.into_body()));
         });
+    // Windows: všechna webview v jednom procesu musí mít stejné parametry prohlížeče
+    #[cfg(windows)]
+    let ui = match tor_port {
+        Some(port) => {
+            use wry::WebViewBuilderExtWindows;
+            ui.with_additional_browser_args(tor_browser_args(port))
+        }
+        None => ui,
+    };
 
     #[cfg(target_os = "linux")]
     let fixed = {
@@ -3184,7 +3506,7 @@ fn main() -> wry::Result<()> {
         vbox.pack_start(&fixed, true, true, 0);
         // tmavé pozadí okna – je vidět v 5px okraji pro roztahování (jinak bílý rámeček)
         let css = gtk::CssProvider::new();
-        if css.load_from_data(b"window, window * { background-color: #0d0d11; }").is_ok() {
+        if css.load_from_data(b"window, window * { background-color: #0b0b0c; }").is_ok() {
             if let Some(screen) = gtk::prelude::GtkWindowExt::screen(window.gtk_window()) {
                 gtk::StyleContext::add_provider_for_screen(&screen, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
             }
@@ -3206,7 +3528,8 @@ fn main() -> wry::Result<()> {
     let content = LRect { x: 0.0, y: UI_HEIGHT, w: size.width, h: (size.height - UI_HEIGHT).max(1.0) };
     let content_px = PhysicalSize::new((content.w * scale) as u32, (content.h * scale) as u32);
     let pointer_queue: Rc<RefCell<Vec<Pointer>>> = Rc::new(RefCell::new(Vec::new()));
-    let servo_disabled = std::env::var_os("FERROX_NO_SERVO").is_some();
+    // Servo neumí proxy → v okně přes Tor jede vše v systémovém enginu
+    let servo_disabled = tor_mode || std::env::var_os("FERROX_NO_SERVO").is_some();
 
     #[cfg(target_os = "linux")]
     let surface = if servo_disabled { None } else { surface::create_in(&fixed, content) };
@@ -3287,6 +3610,9 @@ fn main() -> wry::Result<()> {
         update: None,
         closed: Vec::new(),
         last_private: None,
+        tor_port,
+        tor_status: tor::Status::default(),
+        bg_after: None,
         relayout_at: Vec::new(),
         session_saved: (Vec::new(), 0),
         session_check: Instant::now(),

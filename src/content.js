@@ -1019,17 +1019,18 @@
     host.style.cssText = 'all:initial;position:fixed;top:10px;right:18px;z-index:2147483647;';
     root = host.attachShadow({ mode: 'closed' });
     root.innerHTML = `<style>
-      .box{display:flex;align-items:center;gap:4px;padding:6px 6px 6px 12px;border-radius:12px;
-        background:#1b1e25;border:1px solid #333845;box-shadow:0 10px 30px rgba(0,0,0,.45);
-        font:13px/1.2 system-ui,-apple-system,"Segoe UI",sans-serif;color:#e8eaf0;}
-      input{all:unset;width:200px;font:inherit;color:inherit;caret-color:#ff8a3d;}
-      input::placeholder{color:#7c8294;}
-      .n{min-width:44px;text-align:right;color:#9aa0b0;font-variant-numeric:tabular-nums;padding-right:4px;}
-      .none input{color:#ff6b6b;}
-      button{all:unset;width:26px;height:26px;border-radius:8px;display:grid;place-items:center;cursor:pointer;color:#c9cdd8;}
-      button:hover{background:#2a2e38;color:#fff;}
+      .box{display:flex;align-items:center;gap:2px;height:40px;box-sizing:border-box;padding:0 5px 0 16px;border-radius:999px;
+        background:#232326;border:1px solid #2c2c30;box-shadow:0 10px 30px -10px rgba(0,0,0,.8);
+        font:13.5px/1.2 "Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif;color:#f5f5f7;}
+      input{all:unset;width:200px;font:inherit;color:inherit;caret-color:#4a9bff;}
+      input::placeholder{color:#8d8d95;}
+      .n{min-width:44px;text-align:right;color:#aeaeb5;font-variant-numeric:tabular-nums;padding-right:6px;}
+      .none input{color:#ff5a52;}
+      button{all:unset;width:30px;height:30px;border-radius:999px;display:grid;place-items:center;cursor:pointer;color:#aeaeb5;}
+      button:hover{background:#2f2f33;color:#f5f5f7;}
+      button:focus-visible{outline:2px solid #4a9bff;}
       svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;}
-      .sep{width:1px;height:18px;background:#333845;margin:0 2px;}
+      .sep{width:1px;height:18px;background:#3a3a3f;margin:0 3px;}
     </style>
     <div class="box">
       <input placeholder="Najít na stránce" spellcheck="false" autocomplete="off">
@@ -1127,6 +1128,7 @@
     }
     if (mod && !e.altKey && e.shiftKey && e.code === 'KeyT') combo = 'reopentab';
     else if (mod && !e.altKey && e.shiftKey && e.code === 'KeyN') combo = 'private';
+    else if (!mod && e.altKey && e.shiftKey && e.code === 'KeyN') combo = 'tor';
     else if (mod && !e.altKey && tabn >= 1) combo = 'tab' + tabn;
     else if (mod && !e.altKey) {
       if (k === 't') combo = 'newtab';
@@ -1145,6 +1147,7 @@
       else if (k === 'home') combo = 'home';
     } else if (!mod && !e.altKey) {
       if (k === 'f5') combo = 'reload';
+      else if (k === 'f9') combo = 'reader';
       else if (k === 'f11') combo = 'fullscreen';
       else if (k === 'f12') combo = 'devtools';
     }
@@ -1155,8 +1158,272 @@
     }
   }, true);
 
+  // ---------- myš: odkaz do nové karty ----------
+  // prostřední tlačítko nebo Ctrl/⌘+klik na odkaz → nová karta na pozadí (Shift = rovnou přepnout)
+  const linkOf = (e) => {
+    for (const n of e.composedPath ? e.composedPath() : [e.target]) {
+      if (n && n.tagName === 'A' && n.href && !n.hasAttribute('download')) return n;
+      if (n === document.body) break;
+    }
+    return null;
+  };
+  const openLink = (e) => {
+    const a = linkOf(e);
+    if (!a || !/^https?:/i.test(a.href)) return false;
+    e.preventDefault();
+    e.stopPropagation();
+    post({ t: 'opentab', url: a.href, bg: !e.shiftKey });
+    return true;
+  };
+  // (mouseup – Servo nemusí posílat auxclick; auxclick jen zastaví výchozí otevření okna)
+  addEventListener('mouseup', (e) => { if (e.button === 1) openLink(e); }, true);
+  addEventListener('auxclick', (e) => { if (e.button === 1 && linkOf(e)) { e.preventDefault(); e.stopPropagation(); } }, true);
+  addEventListener('click', (e) => {
+    if (e.button === 0 && (e.ctrlKey || e.metaKey) && !e.altKey) openLink(e);
+  }, true);
+  // prostřední tlačítko na odkazu nemá spustit automatické posouvání
+  addEventListener('mousedown', (e) => { if (e.button === 1 && linkOf(e)) e.preventDefault(); }, true);
+
+  // ---------- myš: gesta pravým tlačítkem (Windows) ----------
+  // podržet pravé tlačítko a táhnout: ← zpět, → vpřed, ↑ nová karta, ↓ obnovit.
+  // Krátký klik pravým tlačítkem dál otevře obvyklou nabídku. (Na macOS a Linuxu se nabídka
+  // otevírá už při stisku, tam gesta nejsou.)
+  if (window.top === window && /^Win/.test(navigator.platform || '')) {
+    const GESTURES = { left: ['back', 'Zpět'], right: ['forward', 'Vpřed'], up: ['newtab', 'Nová karta'], down: ['reload', 'Obnovit'] };
+    const ARROW = { left: 'M19 12H5M11 6l-6 6 6 6', right: 'M5 12h14M13 6l6 6-6 6', up: 'M12 19V5M6 11l6-6 6 6', down: 'M12 5v14M6 13l6 6 6-6' };
+    let g = null;
+    let swallow = false;
+    let hint = null;
+    let hintRoot = null;
+    const dirOf = (dx, dy) => {
+      if (Math.hypot(dx, dy) < 60) return null;
+      return Math.abs(dx) > Math.abs(dy) * 1.4 ? (dx < 0 ? 'left' : 'right')
+        : Math.abs(dy) > Math.abs(dx) * 1.4 ? (dy < 0 ? 'up' : 'down') : null;
+    };
+    const showHint = (dir) => {
+      if (!hint) {
+        hint = document.createElement('ferrox-gesture');
+        hint.style.cssText = 'all:initial;position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:2147483647;pointer-events:none;';
+        hintRoot = hint.attachShadow({ mode: 'closed' });
+        hintRoot.innerHTML = `<style>
+          .g{display:flex;align-items:center;gap:10px;height:44px;padding:0 18px 0 14px;border-radius:999px;background:#232326;
+            color:#f5f5f7;font:600 14px/1 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;box-shadow:0 12px 32px -10px rgba(0,0,0,.8);}
+          .g.none{color:#8d8d95;}
+          svg{width:20px;height:20px;fill:none;stroke:#4a9bff;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round;}
+        </style><div class="g"><svg viewBox="0 0 24 24"><path/></svg><span></span></div>`;
+      }
+      if (!hint.isConnected) document.documentElement.appendChild(hint);
+      const box = hintRoot.querySelector('.g');
+      box.classList.toggle('none', !dir);
+      hintRoot.querySelector('path').setAttribute('d', dir ? ARROW[dir] : '');
+      hintRoot.querySelector('svg').style.display = dir ? '' : 'none';
+      hintRoot.querySelector('span').textContent = dir ? GESTURES[dir][1] : 'Gesto zrušeno';
+    };
+    const hideHint = () => { if (hint) hint.remove(); };
+    addEventListener('mousedown', (e) => {
+      if (e.button === 2) { g = { x: e.clientX, y: e.clientY, moved: false }; swallow = false; }
+      else g = null;
+    }, true);
+    addEventListener('mousemove', (e) => {
+      if (!g) return;
+      if (!(e.buttons & 2)) { g = null; hideHint(); return; }
+      const dx = e.clientX - g.x;
+      const dy = e.clientY - g.y;
+      if (!g.moved && Math.hypot(dx, dy) < 25) return;
+      g.moved = true;
+      showHint(dirOf(dx, dy));
+    }, true);
+    addEventListener('mouseup', (e) => {
+      if (e.button !== 2 || !g) return;
+      const dir = g.moved ? dirOf(e.clientX - g.x, e.clientY - g.y) : null;
+      swallow = g.moved;   // po tažení nabídku neotevírat, ani když gesto nevyšlo
+      g = null;
+      hideHint();
+      if (dir) post({ t: 'key', k: GESTURES[dir][0] });
+    }, true);
+    addEventListener('contextmenu', (e) => {
+      if (swallow) { e.preventDefault(); e.stopImmediatePropagation(); swallow = false; }
+    }, true);
+    addEventListener('blur', () => { g = null; hideHint(); });
+  }
+
   // ---------- kosmetické filtry (jen hlavní stránka, ne iframy) ----------
   if (!/^https?:/.test(location.protocol) || window.top !== window) return;
+
+  // ---------- čtečka (F9 / ikona v adresním řádku) ----------
+  // Vytáhne ze stránky text článku a ukáže ho čistě, bez reklam a menu. Obsah se skládá
+  // znovu z povolených prvků (jen text, odkazy a obrázky) – ze stránky nic nespustí.
+  (() => {
+    let host = null;
+    let root = null;
+    let prevOverflow = '';
+    const KEEP = new Set(['P', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'UL', 'OL', 'LI', 'BLOCKQUOTE', 'PRE', 'CODE', 'FIGURE',
+      'FIGCAPTION', 'IMG', 'A', 'STRONG', 'B', 'EM', 'I', 'BR', 'HR', 'TABLE', 'THEAD', 'TBODY', 'TR', 'TD', 'TH', 'SUP', 'SUB', 'MARK']);
+    const SKIP = 'script,style,noscript,iframe,form,button,input,select,textarea,nav,aside,footer,header,svg,canvas,video,audio,' +
+      '[role=navigation],[role=complementary],[aria-hidden=true],[hidden],.ad,.ads,.advert,.share,.social,.related,.comments,#comments';
+    const textLen = (el) => (el.textContent || '').replace(/\s+/g, ' ').trim().length;
+
+    // kontejner s nejvíc textu v odstavcích
+    const findArticle = () => {
+      const scores = new Map();
+      for (const p of document.querySelectorAll('p, pre, blockquote')) {
+        if (p.closest(SKIP)) continue;
+        const len = textLen(p);
+        if (len < 40) continue;
+        const parent = p.parentElement;
+        if (!parent) continue;
+        scores.set(parent, (scores.get(parent) || 0) + len);
+        const gp = parent.parentElement;
+        if (gp) scores.set(gp, (scores.get(gp) || 0) + len / 2);
+      }
+      let best = null, bestScore = 0;
+      for (const [el, sc] of scores) if (sc > bestScore) { best = el; bestScore = sc; }
+      const art = document.querySelector('article');
+      if (art && textLen(art) > bestScore * 0.8 && (!best || art.contains(best) || best.contains(art))) best = art.contains(best) ? art : best;
+      return bestScore >= 500 ? best : null;
+    };
+
+    // bezpečná kopie: jen povolené značky a pár atributů
+    const copy = (node, out, depth) => {
+      if (depth > 40) return;
+      for (const n of node.childNodes) {
+        if (n.nodeType === 3) { out.appendChild(document.createTextNode(n.textContent)); continue; }
+        if (n.nodeType !== 1) continue;
+        if (n.matches(SKIP)) continue;
+        const tag = n.tagName;
+        if (tag === 'IMG') {
+          const src = n.currentSrc || n.src;
+          if (!/^https?:/i.test(src) || (n.naturalWidth && n.naturalWidth < 80)) continue;
+          const img = document.createElement('img');
+          img.src = src;
+          img.alt = n.alt || '';
+          img.loading = 'lazy';
+          out.appendChild(img);
+          continue;
+        }
+        if (!KEEP.has(tag)) { copy(n, out, depth + 1); continue; }
+        const el = document.createElement(tag === 'H1' ? 'h2' : tag.toLowerCase());
+        if (tag === 'A') {
+          if (/^https?:/i.test(n.href)) { el.href = n.href; el.target = '_blank'; el.rel = 'noopener noreferrer'; }
+        }
+        copy(n, el, depth + 1);
+        if (tag !== 'BR' && tag !== 'HR' && !el.textContent.trim() && !el.querySelector('img')) continue;
+        out.appendChild(el);
+      }
+    };
+
+    const CSS = `
+      :host { all: initial; }
+      .wrap { position: fixed; inset: 0; overflow: auto; background: var(--bg); color: var(--ink);
+        font: var(--size) / 1.7 "Segoe UI Variable Text", "Segoe UI", -apple-system, system-ui, sans-serif; letter-spacing: -.006em; }
+      .wrap.dark { --bg: #0b0b0c; --ink: #ececef; --muted: #a2a2aa; --line: #2c2c30; --raised: #232326; --accent: #6aa8ff; }
+      .wrap.light { --bg: #f7f6f3; --ink: #1c1c1f; --muted: #5f5f67; --line: #e2e1dc; --raised: #ebeae6; --accent: #0a6cf5; }
+      .bar { position: sticky; top: 0; display: flex; align-items: center; gap: 6px; padding: 10px 16px;
+        background: color-mix(in srgb, var(--bg) 88%, transparent); backdrop-filter: blur(12px); z-index: 1; }
+      .bar .site { flex: 1; color: var(--muted); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .bar button { all: unset; height: 32px; min-width: 32px; padding: 0 10px; box-sizing: border-box; border-radius: 999px;
+        display: inline-grid; place-items: center; cursor: pointer; color: var(--muted); font: 600 13px "Segoe UI", system-ui, sans-serif; }
+      .bar button:hover { background: var(--raised); color: var(--ink); }
+      .bar button:focus-visible { outline: 2px solid var(--accent); }
+      .bar .close { background: var(--ink); color: var(--bg); padding: 0 14px; }
+      .bar .close:hover { background: var(--ink); color: var(--bg); opacity: .9; }
+      article { max-width: 680px; margin: 0 auto; padding: 24px 24px 120px; }
+      h1.t { font-size: 2em; line-height: 1.15; letter-spacing: -.03em; font-weight: 650; margin: 8px 0 10px; text-wrap: balance; }
+      .meta { color: var(--muted); font-size: .8em; margin-bottom: 28px; padding-bottom: 20px; border-bottom: 1px solid var(--line); }
+      h2, h3, h4, h5, h6 { line-height: 1.25; letter-spacing: -.02em; margin: 1.6em 0 .5em; font-weight: 650; }
+      p, ul, ol, blockquote, pre, figure, table { margin: 0 0 1.1em; }
+      p { text-wrap: pretty; }
+      a { color: var(--accent); text-decoration: none; }
+      a:hover { text-decoration: underline; }
+      img { display: block; max-width: 100%; height: auto; border-radius: 12px; margin: 1.2em auto; }
+      figcaption { color: var(--muted); font-size: .85em; text-align: center; }
+      blockquote { border-left: 3px solid var(--line); padding-left: 1em; color: var(--muted); }
+      pre, code { font-family: ui-monospace, Consolas, monospace; font-size: .88em; }
+      pre { background: var(--raised); padding: 14px 16px; border-radius: 12px; overflow: auto; }
+      table { border-collapse: collapse; width: 100%; font-size: .9em; }
+      td, th { border-bottom: 1px solid var(--line); padding: 6px 8px; text-align: left; }
+      hr { border: 0; border-top: 1px solid var(--line); margin: 2em 0; }
+      .msg { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); padding: 10px 18px; border-radius: 999px;
+        background: #232326; color: #f5f5f7; font: 500 14px "Segoe UI", system-ui, sans-serif; box-shadow: 0 10px 30px -10px rgba(0,0,0,.8); }
+    `;
+    const SETTINGS_KEY = '__ferroxReader';
+    const prefs = () => {
+      try { return JSON.parse(sessionStorage.getItem(SETTINGS_KEY)) || {}; } catch (_) { return {}; }
+    };
+    const savePrefs = (p) => { try { sessionStorage.setItem(SETTINGS_KEY, JSON.stringify(p)); } catch (_) {} };
+
+    const notice = (text) => {
+      const h = document.createElement('ferrox-reader-msg');
+      h.style.cssText = 'all:initial;position:fixed;z-index:2147483647;inset:0;pointer-events:none;';
+      const r = h.attachShadow({ mode: 'closed' });
+      r.innerHTML = `<style>${CSS}</style><div class="msg"></div>`;
+      r.querySelector('.msg').textContent = text;
+      document.documentElement.appendChild(h);
+      setTimeout(() => h.remove(), 2600);
+    };
+
+    const close = () => {
+      if (!host) return;
+      host.remove();
+      host = null;
+      document.documentElement.style.overflow = prevOverflow;
+    };
+
+    const open = () => {
+      const art = findArticle();
+      if (!art) { notice('Tady čtečka nenašla žádný článek'); return; }
+      const body = document.createElement('div');
+      copy(art, body, 0);
+      const h1 = document.querySelector('h1');
+      const title = (h1 && textLen(h1) > 5 ? h1.textContent : document.title).replace(/\s+/g, ' ').trim();
+      // nadpis už je nahoře – v textu ho nezdvojovat
+      const first = body.querySelector('h2');
+      if (first && first.textContent.trim() === title) first.remove();
+      const words = (body.textContent.match(/\S+/g) || []).length;
+      const p = prefs();
+      let size = p.size || 19;
+      host = document.createElement('ferrox-reader');
+      host.style.cssText = 'all:initial;position:fixed;inset:0;z-index:2147483646;';
+      root = host.attachShadow({ mode: 'closed' });
+      root.innerHTML = `<style>${CSS}</style>
+        <div class="wrap ${p.light ? 'light' : 'dark'}" tabindex="-1">
+          <div class="bar">
+            <span class="site"></span>
+            <button class="smaller" title="Menší písmo">A−</button>
+            <button class="bigger" title="Větší písmo">A+</button>
+            <button class="theme" title="Světlý / tmavý"></button>
+            <button class="close" title="Zavřít čtečku (Esc / F9)">Zavřít</button>
+          </div>
+          <article><h1 class="t"></h1><div class="meta"></div><div class="body"></div></article>
+        </div>`;
+      const wrap = root.querySelector('.wrap');
+      const apply = () => {
+        wrap.style.setProperty('--size', size + 'px');
+        root.querySelector('.theme').textContent = wrap.classList.contains('light') ? 'Tmavý' : 'Světlý';
+        savePrefs({ size, light: wrap.classList.contains('light') });
+      };
+      root.querySelector('.site').textContent = location.hostname.replace(/^www\./, '');
+      root.querySelector('.t').textContent = title;
+      root.querySelector('.meta').textContent = `${location.hostname.replace(/^www\./, '')} · čtení asi ${Math.max(1, Math.round(words / 200))} min`;
+      root.querySelector('.body').appendChild(body);
+      root.querySelector('.smaller').onclick = () => { size = Math.max(14, size - 1); apply(); };
+      root.querySelector('.bigger').onclick = () => { size = Math.min(30, size + 1); apply(); };
+      root.querySelector('.theme').onclick = () => { wrap.classList.toggle('light'); wrap.classList.toggle('dark'); apply(); };
+      root.querySelector('.close').onclick = close;
+      wrap.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.preventDefault(); close(); } });
+      apply();
+      prevOverflow = document.documentElement.style.overflow;
+      document.documentElement.style.overflow = 'hidden';
+      document.documentElement.appendChild(host);
+      wrap.focus();
+    };
+
+    try {
+      Object.defineProperty(window, '__ferroxReader', {
+        value: Object.freeze({ toggle: () => (host ? close() : open()) }), configurable: false,
+      });
+    } catch (_) {}
+  })();
 
   let styleEl = null;
   window.__rbCss = (css) => {
@@ -1367,7 +1634,7 @@
       if (user && !user.value) setValue(user, login.username);
       setValue(pw, login.password);
       pw.dataset.ferroxFilled = '1';
-      pw.style.backgroundColor = 'rgba(255,106,61,.10)';
+      pw.style.backgroundColor = 'rgba(74,155,255,.12)';
     }
   };
   // Hesla se vyplní až po akci uživatele (klik / Tab do přihlašovacího pole), ne samy při
