@@ -105,6 +105,41 @@
   .tab .x:hover { background: var(--raised); color: var(--ink); }
   .tab.narrow .title, .tab.narrow:not(.active) .x { display: none; }
   .tab.narrow { padding: 0; justify-content: center; }
+  /* připnutá karta – jen ikona */
+  .tab.pinned { flex: 0 0 40px; padding: 0; justify-content: center; }
+  .tab.pinned .title, .tab.pinned .x, .tab.pinned .eng { display: none; }
+  /* uspaná karta (stránka není v paměti) */
+  .tab.asleep .title, .tab.asleep .ico { opacity: .55; }
+  .tab.asleep .eng { background: none; box-shadow: inset 0 0 0 1.5px var(--dim); }
+  .tab .snd {
+    width: 20px; height: 20px; flex: none; border-radius: 999px; display: none; place-items: center; color: var(--accent);
+    margin-right: -4px;
+  }
+  .tab .snd svg { width: 13px; height: 13px; stroke-width: 2; }
+  .tab .snd:hover { background: var(--raised); }
+  .tab.audio .snd, .tab.muted .snd { display: grid; }
+  .tab.muted .snd { color: var(--faint); }
+  .tab.pinned .snd { position: absolute; right: 1px; top: -1px; width: 16px; height: 16px; margin: 0; background: var(--ground); }
+  .tab.pinned .snd svg { width: 11px; height: 11px; }
+  .tab.menu:not(.active) { background: var(--raised); color: var(--ink); }
+
+  /* nabídka karty: pravé tlačítko na kartě, ukáže se na místě adresního řádku */
+  #tabmenu {
+    position: fixed; left: 0; right: 0; top: 42px; bottom: 0; z-index: 4; display: none; align-items: center; gap: 4px;
+    padding: 0 10px; background: var(--surface); border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: none;
+  }
+  #tabmenu::-webkit-scrollbar { display: none; }
+  #tabmenu.on { display: flex; }
+  #tabmenu .name {
+    max-width: 220px; padding: 0 10px 0 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    font-weight: 600; font-size: 13px; flex: none;
+  }
+  #tabmenu button {
+    height: 32px; padding: 0 13px; border-radius: 999px; font-size: 13px; font-weight: 500; color: var(--muted);
+    white-space: nowrap; flex: none; transition: background .15s, color .15s;
+  }
+  #tabmenu button:hover { background: var(--raised); color: var(--ink); }
+  #tabmenu .esc { margin-left: auto; }
 
   #newtab {
     width: 30px; height: 30px; flex: none; border-radius: 999px; margin: 0 0 4px 6px;
@@ -415,6 +450,7 @@
 
     <div id="progress"></div>
   </div>
+  <div id="tabmenu" role="menu"></div>
   <div id="toast"></div>
   <div id="ask"><svg viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M17 6l3 3M15 8l2 2"/></svg><span class="txt"></span></div>
 
@@ -422,6 +458,8 @@
   const $ = (id) => document.getElementById(id);
   const send = (cmd, extra = {}) => window.ipc.postMessage(JSON.stringify({ cmd, ...extra }));
   const ICON_HOME = '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>';
+  const ICON_SOUND = '<svg viewBox="0 0 24 24"><path d="M11 5 6.5 9H3v6h3.5L11 19z"/><path d="M15.5 9a4.2 4.2 0 0 1 0 6M18.5 6.5a8 8 0 0 1 0 11"/></svg>';
+  const ICON_MUTED = '<svg viewBox="0 0 24 24"><path d="M11 5 6.5 9H3v6h3.5L11 19z"/><path d="M16 9.5l5 5M21 9.5l-5 5"/></svg>';
   const ICON_X = '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>';
 
   const tabsEl = $('tabs');
@@ -436,6 +474,10 @@
     el.className = 'tab enter';
     el.addEventListener('animationend', () => el.classList.remove('enter'), { once: true });
     el.innerHTML = '<span class="ico"></span><div class="title"></div><span class="eng"></span>';
+    const snd = document.createElement('button');
+    snd.className = 'snd';
+    snd.onclick = (e) => { e.stopPropagation(); send('tabact', { id: t.id, a: 'mute' }); };
+    el.appendChild(snd);
     const x = document.createElement('button');
     x.className = 'x';
     x.title = 'Zavřít kartu (Ctrl+W)';
@@ -444,10 +486,69 @@
     el.appendChild(x);
     el.onmousedown = (e) => {
       if (e.button === 1) { e.preventDefault(); send('closetab', { id: t.id }); }
-      else if (e.button === 0 && !e.target.closest('.x')) { send('switch', { id: t.id }); startDrag(el, t.id, e); }
+      else if (e.button === 0 && !e.target.closest('.x, .snd')) { send('switch', { id: t.id }); startDrag(el, t.id, e); }
     };
+    el.oncontextmenu = (e) => { e.preventDefault(); openTabMenu(t.id); };
     return el;
   }
+
+  // ---------- nabídka karty (pravé tlačítko)
+  const menu = $('tabmenu');
+  let menuTab = null;
+  function openTabMenu(id) {
+    const t = state && state.tabs.find((x) => x.id === id);
+    if (!t) return;
+    closeTabMenu();
+    menuTab = id;
+    const idx = state.tabs.indexOf(t);
+    const plain = state.tabs.filter((x) => !x.pinned && x.id !== id);
+    const right = state.tabs.slice(idx + 1).filter((x) => !x.pinned);
+    const items = [
+      [t.pinned ? 'Odepnout' : 'Připnout', 'pin', t.pinned || !!t.host],
+      [t.asleep ? 'Probudit' : 'Obnovit', 'reload', true],
+      ['Zdvojit', 'duplicate', !!t.host],
+      [t.muted ? 'Zapnout zvuk' : 'Ztlumit', 'mute', t.canMute],
+      ['Uspat', 'sleep', !t.active && !t.asleep],
+      ['Do nového okna', 'window', state.tabs.length > 1],
+      ['Zavřít ostatní', 'others', plain.length > 0],
+      ['Zavřít vpravo', 'right', right.length > 0],
+      ['Zavřít', 'close', !t.pinned],
+    ];
+    const name = document.createElement('span');
+    name.className = 'name';
+    name.textContent = t.title || 'Nová karta';
+    menu.replaceChildren(name);
+    for (const [label, action, on] of items) {
+      if (!on) continue;
+      const b = document.createElement('button');
+      b.textContent = label;
+      b.setAttribute('role', 'menuitem');
+      b.onclick = () => { closeTabMenu(); send('tabact', { id, a: action }); };
+      menu.append(b);
+    }
+    const esc = document.createElement('button');
+    esc.className = 'esc';
+    esc.title = 'Zavřít nabídku (Esc)';
+    esc.innerHTML = ICON_X;
+    esc.style.padding = '0 8px';
+    esc.onclick = closeTabMenu;
+    menu.append(esc);
+    menu.classList.add('on');
+    menu.scrollLeft = 0;
+    tabEls.get(id)?.classList.add('menu');
+    tabEls.get(id).title = '';
+  }
+  function closeTabMenu() {
+    if (menuTab === null) return;
+    tabEls.get(menuTab)?.classList.remove('menu');
+    menuTab = null;
+    menu.classList.remove('on');
+  }
+  addEventListener('mousedown', (e) => { if (menuTab !== null && !menu.contains(e.target)) closeTabMenu(); }, true);
+  addEventListener('blur', () => closeTabMenu());
+  addEventListener('keydown', (e) => { if (e.key === 'Escape' && menuTab !== null) { e.preventDefault(); closeTabMenu(); } }, true);
+  // kolečko nad nabídkou ji v úzkém okně posune do strany
+  menu.addEventListener('wheel', (e) => { menu.scrollLeft += e.deltaY || e.deltaX; }, { passive: true });
 
   function setIcon(el, t) {
     const key = t.loading ? 'loading' : (t.host || 'home');
@@ -461,9 +562,10 @@
     }
     slot.className = 'ico fav' + (t.host ? '' : ' home');
     if (!t.host) { slot.innerHTML = ICON_HOME; return; }
-    const letter = () => (t.title || t.host).trim().charAt(0).toUpperCase();
+    const letter = () => t.host.replace(/^www\./, '').charAt(0).toUpperCase();
     // okno přes Tor: ikony webů se nestahují (dotaz na cizí server by prozradil, kam chodíš)
-    if (document.body.classList.contains('tor')) { slot.textContent = letter(); return; }
+    // (stejně tak v anonymním okně)
+    if (document.body.classList.contains('tor') || document.body.classList.contains('private')) { slot.textContent = letter(); return; }
     const img = new Image();
     img.src = 'https://icons.duckduckgo.com/ip3/' + t.host + '.ico';
     img.onerror = () => { img.remove(); slot.textContent = letter(); };
@@ -516,15 +618,28 @@
       el.classList.toggle('active', t.active);
       const dot = el.querySelector('.eng');
       dot.classList.toggle('system', t.engine === 'system');
-      dot.title = t.engine === 'system' ? 'Systémový engine' : 'Engine Servo';
+      dot.title = (t.engine === 'system' ? 'Systémový engine' : 'Engine Servo') + (t.asleep ? ' · uspaná' : '');
+      el.classList.toggle('pinned', !!t.pinned);
+      el.classList.toggle('asleep', !!t.asleep);
+      el.classList.toggle('audio', !!t.audio);
+      el.classList.toggle('muted', !!t.muted);
+      const snd = el.querySelector('.snd');
+      if (snd.dataset.muted !== String(!!t.muted)) {
+        snd.dataset.muted = String(!!t.muted);
+        snd.innerHTML = t.muted ? ICON_MUTED : ICON_SOUND;
+        snd.title = t.muted ? 'Zapnout zvuk karty' : 'Ztlumit kartu';
+      }
       el.querySelector('.title').textContent = t.title || 'Nová karta';
-      el.title = (t.title || 'Nová karta') + (t.host ? '\n' + t.host : '');
+      el.title = (t.title || 'Nová karta') + (t.host ? '\n' + t.host : '') + (t.asleep ? '\nUspaná – načte se po kliknutí' : '');
+      if (menuTab === t.id) el.title = '';   // popisek by zakryl nabídku
       setIcon(el, t);
       if (el !== dragging) tabsEl.insertBefore(el, plus);   // drží pořadí
     }
     for (const [id, el] of tabEls) if (!alive.has(id)) { el.remove(); tabEls.delete(id); }
     // hodně karet → jen ikonky
-    const narrow = tabsEl.clientWidth / Math.max(tabs.length, 1) < 90;
+    const wide = tabs.filter((t) => !t.pinned).length;
+    const narrow = (tabsEl.clientWidth - (tabs.length - wide) * 42) / Math.max(wide, 1) < 90;
+    if (menuTab !== null && !alive.has(menuTab)) closeTabMenu();
     tabEls.forEach((el) => el.classList.toggle('narrow', narrow));
   }
 
@@ -600,7 +715,7 @@
       }
       const lock = $('lock');
       lock.classList.toggle('secure', s.secure);
-      lock.classList.toggle('insecure', !!s.url && !s.secure);
+      lock.classList.toggle('insecure', !!s.url && !s.secure && !s.internal);
       lock.style.display = s.url ? '' : 'none';
 
       const star = $('star');
@@ -819,6 +934,7 @@
     if (mod && !e.altKey && e.shiftKey && e.code === 'KeyT') c = 'reopentab';
     else if (mod && !e.altKey && e.shiftKey && e.code === 'KeyN') c = 'private';
     else if (!mod && e.altKey && e.shiftKey && e.code === 'KeyN') c = 'tor';
+    else if (mod && !e.altKey && !e.shiftKey && e.code === 'KeyN') c = 'window';
     else if (mod && !e.altKey && TABN >= 1) c = 'tab' + TABN;
     else if (mod && !e.altKey) {
       if (k === 't') c = 'newtab';

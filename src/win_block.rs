@@ -9,7 +9,7 @@ use webview2_com::{
 };
 use windows::{
     Win32::System::Com::IStream,
-    core::{HSTRING, PWSTR},
+    core::{HSTRING, Interface, PWSTR},
 };
 use wry::WebViewExtWindows;
 
@@ -98,6 +98,32 @@ pub fn install(webview: &wry::WebView, shields: Rc<Shields>, tab_id: u32) -> win
         )?;
     }
     Ok(())
+}
+
+/// Hlásí, kdy karta začne / přestane hrát zvuk (ikona reproduktoru na kartě).
+pub fn on_audio(webview: &wry::WebView, f: impl Fn(bool) + 'static) -> windows::core::Result<()> {
+    let core: ICoreWebView2_8 = webview.webview().cast()?;
+    let mut token = 0i64;
+    unsafe {
+        core.add_IsDocumentPlayingAudioChanged(
+            &webview2_com::IsDocumentPlayingAudioChangedEventHandler::create(Box::new(move |sender, _| {
+                if let Some(sender) = sender {
+                    let mut on = windows::core::BOOL::default();
+                    sender.cast::<ICoreWebView2_8>()?.IsDocumentPlayingAudio(&mut on)?;
+                    f(on.as_bool());
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+    }
+    Ok(())
+}
+
+/// Ztlumí / zapne zvuk celé karty (i vložených rámů).
+pub fn set_muted(webview: &wry::WebView, muted: bool) -> windows::core::Result<()> {
+    let core: ICoreWebView2_8 = webview.webview().cast()?;
+    unsafe { core.SetIsMuted(muted) }
 }
 
 /// Video / stránka chce celou obrazovku (`element.requestFullscreen()`).

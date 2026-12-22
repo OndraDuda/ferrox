@@ -494,8 +494,17 @@
     $app.append(el('div', { class: 'card' }, el('h2', {}, 'Při spuštění'),
       el('div', { class: 'opt' },
         el('div', { class: 'main' }, el('div', {}, 'Pokračovat tam, kde jsem skončil'),
-          el('div', { class: 'muted small' }, 'Po spuštění Ferroxu se znovu otevřou karty z minula – i po pádu nebo vypnutí počítače. Anonymní okna se nikdy neukládají.')),
-        sw(!!DATA.restoreTabs, (on) => api('set_restore_tabs', { on })))));
+          el('div', { class: 'muted small' }, 'Po spuštění Ferroxu se znovu otevřou karty z minula – i po pádu nebo vypnutí počítače. Načte se jen ta poslední, ostatní až po kliknutí, takže start je rychlý i s desítkami karet. Anonymní okna se nikdy neukládají.')),
+        sw(!!DATA.restoreTabs, (on) => api('set_restore_tabs', { on }))),
+      el('div', { class: 'opt' },
+        el('div', { class: 'main' }, el('div', {}, 'Připnuté karty'),
+          el('div', { class: 'muted small' }, 'Otevřou se vždycky. Kartu připneš pravým tlačítkem na ni v liště.')))));
+
+    $app.append(el('div', { class: 'card' }, el('h2', {}, 'Paměť'),
+      el('div', { class: 'opt' },
+        el('div', { class: 'main' }, el('div', {}, 'Uspávat nepoužívané karty'),
+          el('div', { class: 'muted small' }, 'Karta, kterou jsi dlouho neotevřel, uvolní paměť. V liště zůstane a po kliknutí se načte znovu na stejném místě. Neuspí se připnutá karta, hrající zvuk, rozepsaný formulář ani běžící stahování.')),
+        seg([[0, 'Nikdy'], [15, '15 min'], [60, '1 h'], [240, '4 h']], DATA.sleepMinutes ?? 60, (v) => api('set_sleep', { minutes: v })))));
 
     $app.append(el('div', { class: 'card' }, el('h2', {}, 'Soukromí'),
       el('div', { class: 'opt' },
@@ -606,7 +615,7 @@
     const C = mac ? '⌘' : 'Ctrl';
     const KEYS = [
       ['Nová karta', C + '+T'], ['Zavřít kartu', C + '+W'], ['Znovu otevřít zavřenou kartu', C + '+Shift+T'],
-      ['Nové anonymní okno', C + '+Shift+N'], ['Okno přes Tor', (mac ? '⌥' : 'Alt') + '+Shift+N'], ['Další / předchozí karta', C + '+Tab / ' + C + '+Shift+Tab'],
+      ['Nové okno', C + '+N'], ['Nové anonymní okno', C + '+Shift+N'], ['Okno přes Tor', (mac ? '⌥' : 'Alt') + '+Shift+N'], ['Další / předchozí karta', C + '+Tab / ' + C + '+Shift+Tab'],
       ['Karta podle pořadí', C + '+1 … 9 (i ' + C + '+ě, š, č…)'], ['Najít na stránce', C + '+F'],
       ['Další / předchozí výsledek', 'Enter / Shift+Enter, F3'], ['Adresní řádek', C + '+L'],
       ['Obnovit stránku', 'F5 / ' + C + '+R'], ['Záložka', C + '+D'], ['Historie', C + '+H'], ['Stažené', C + '+J'],
@@ -623,6 +632,7 @@
       ['Karta do nového okna', 'Vytáhnout kartu dolů do stránky'],
       ['Přepnout kartu', 'Kolečko nad kartami'],
       ['Zavřít kartu', 'Prostřední tlačítko na kartě'],
+      ['Nabídka karty (připnout, uspat, ztlumit…)', 'Pravé tlačítko na kartě'],
       ['Zdvojit kartu', 'Prostředním na tlačítko Obnovit'],
       ['Zpět / vpřed', 'Boční tlačítka myši'],
       ['Okno přes Tor', 'Pravým na ikonu anonymního okna'],

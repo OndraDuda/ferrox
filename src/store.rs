@@ -110,6 +110,20 @@ pub struct Settings {
     pub last_tabs: Vec<String>,
     #[serde(default)]
     pub last_active: usize,
+    /// Názvy karet z posledního běhu (stejné pořadí jako `last_tabs`) – karta se jménem se ukáže
+    /// hned, i když se její stránka načte až po kliknutí.
+    #[serde(default)]
+    pub last_titles: Vec<String>,
+    /// Připnuté karty (v pořadí zleva). Otevřou se při každém spuštění.
+    #[serde(default)]
+    pub pinned: Vec<Bookmark>,
+    /// Po kolika minutách bez použití se karta uspí (uvolní paměť). 0 = nikdy.
+    #[serde(default = "default_sleep")]
+    pub sleep_minutes: u32,
+}
+
+fn default_sleep() -> u32 {
+    60
 }
 
 fn default_web_theme() -> String {
@@ -138,6 +152,9 @@ impl Default for Settings {
             restore_tabs: false,
             last_tabs: Vec::new(),
             last_active: 0,
+            last_titles: Vec::new(),
+            pinned: Vec::new(),
+            sleep_minutes: default_sleep(),
         }
     }
 }
@@ -186,10 +203,33 @@ fn downloads_path() -> PathBuf {
     data_dir().join("stazene.json")
 }
 
+/// Kdy naposledy tenhle proces soubor četl nebo zapsal. Když se čas změní, zapsalo ho mezitím
+/// jiné okno Ferroxu (karta vytažená do vlastního okna běží jako samostatný proces).
+static SEEN: Mutex<Option<HashMap<PathBuf, SystemTime>>> = Mutex::new(None);
+
+fn modified(path: &std::path::Path) -> Option<SystemTime> {
+    fs::metadata(path.with_extension("bin")).and_then(|m| m.modified()).ok()
+}
+
+fn mark_seen(path: &std::path::Path) {
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(t) = modified(path) {
+        seen.get_or_insert_default().insert(path.to_path_buf(), t);
+    }
+}
+
+/// Změnilo soubor od posledního čtení / zápisu jiné okno?
+fn changed_elsewhere(path: &std::path::Path) -> bool {
+    let Some(now) = modified(path) else { return false };
+    let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    seen.as_ref().and_then(|s| s.get(path)).is_none_or(|t| *t != now)
+}
+
 /// Načte zašifrovaný soubor profilu (`*.bin`). Starý nešifrovaný `*.json` se převezme a při
 /// příštím uložení smaže.
 fn read_json<T: for<'de> Deserialize<'de> + Default>(path: PathBuf) -> T {
     let enc = path.with_extension("bin");
+    mark_seen(&path);
     if let Ok(bytes) = fs::read(&enc) {
         match crate::crypto::open(&bytes) {
             Some(plain) => return serde_json::from_slice(&plain).unwrap_or_default(),
@@ -220,6 +260,7 @@ fn write_json<T: Serialize>(path: PathBuf, value: &T) {
     // nejdřív do dočasného souboru, ať se při pádu nerozbije původní
     let tmp = path.with_extension("tmp");
     if fs::write(&tmp, data).is_ok() && fs::rename(&tmp, &enc).is_ok() {
+        mark_seen(&path);
         // starý nešifrovaný soubor pryč
         let _ = fs::remove_file(&path);
     }
@@ -253,6 +294,36 @@ impl Data {
     }
     pub fn save_downloads(&self) {
         write_json(downloads_path(), &self.downloads);
+    }
+
+    /// Převezme změny, které mezitím uložilo jiné okno Ferroxu – jinak by je další uložení
+    /// z tohohle okna přepsalo. Vrací `true`, když se změnilo nastavení (štíty, záložky…).
+    pub fn sync(&mut self) -> bool {
+        if is_private() {
+            return false;
+        }
+        if changed_elsewhere(&history_path()) {
+            self.history = read_json(history_path());
+        }
+        if changed_elsewhere(&downloads_path()) {
+            let mut list: Vec<Download> = read_json(downloads_path());
+            // průběh stahování, které běží v tomhle okně, máme čerstvější
+            for d in &mut list {
+                if let Some(own) = self.downloads.iter().find(|o| o.id == d.id && o.url == d.url && o.received > d.received) {
+                    *d = own.clone();
+                }
+            }
+            self.downloads = list;
+            self.next_download = self.next_download.max(self.downloads.iter().map(|d| d.id).max().unwrap_or(0) + 1);
+        }
+        if let Some(v) = self.vault.as_mut() {
+            v.sync();
+        }
+        if changed_elsewhere(&settings_path()) {
+            self.settings = read_json(settings_path());
+            return true;
+        }
+        false
     }
 
     pub fn is_bookmarked(&self, url: &str) -> bool {

@@ -49,10 +49,16 @@ pub struct Vault {
     /// nové hlavní heslo, kterým se má datový klíč při příštím uložení obalit
     pending_master: Option<Zeroizing<String>>,
     path: PathBuf,
+    /// čas souboru při posledním čtení / zápisu (pozná změnu z jiného okna Ferroxu)
+    seen: Option<std::time::SystemTime>,
 }
 
 fn vault_path() -> PathBuf {
     data_dir().join("hesla.bin")
+}
+
+fn file_time(path: &std::path::Path) -> Option<std::time::SystemTime> {
+    fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 fn wrap(kek: &[u8; 32], data_key: &[u8; 32], mode: u8) -> Option<Vec<u8>> {
@@ -79,6 +85,7 @@ impl Vault {
             wrapped: Vec::new(),
             sealed: Vec::new(),
             pending_master: None,
+            seen: file_time(&path),
             path,
         };
         let Ok(bytes) = fs::read(&v.path) else {
@@ -133,6 +140,21 @@ impl Vault {
             }
             None => false,
         }
+    }
+
+    /// Trezor mezitím uložilo jiné okno Ferroxu → převzít jeho změny (jinak by je další uložené
+    /// heslo z tohohle okna přepsalo). Odemčený trezor zůstane odemčený.
+    pub fn sync(&mut self) {
+        let now = file_time(&self.path);
+        if now.is_none() || now == self.seen {
+            return;
+        }
+        let key = self.data_key.take();
+        let mut fresh = Self::open_at(self.path.clone());
+        if let (true, Some(key)) = (fresh.is_locked(), key) {
+            fresh.unlock_with(key);
+        }
+        *self = fresh;
     }
 
     pub fn is_locked(&self) -> bool {
@@ -259,7 +281,9 @@ impl Vault {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
             }
-            return fs::rename(&tmp, &self.path).is_ok();
+            let ok = fs::rename(&tmp, &self.path).is_ok();
+            self.seen = file_time(&self.path);
+            return ok;
         }
         false
     }

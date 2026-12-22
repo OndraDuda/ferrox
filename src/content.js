@@ -1129,6 +1129,7 @@
     if (mod && !e.altKey && e.shiftKey && e.code === 'KeyT') combo = 'reopentab';
     else if (mod && !e.altKey && e.shiftKey && e.code === 'KeyN') combo = 'private';
     else if (!mod && e.altKey && e.shiftKey && e.code === 'KeyN') combo = 'tor';
+    else if (mod && !e.altKey && !e.shiftKey && e.code === 'KeyN') combo = 'window';
     else if (mod && !e.altKey && tabn >= 1) combo = 'tab' + tabn;
     else if (mod && !e.altKey) {
       if (k === 't') combo = 'newtab';
@@ -1138,6 +1139,8 @@
       else if (k === 'l') combo = 'focusurl';
       else if (k === 'r') combo = 'reload';
       else if (k === 'd') combo = 'bookmark';
+      else if (k === 'h') combo = 'history';
+      else if (k === 'j') combo = 'downloads';
       else if (k === 'tab') combo = e.shiftKey ? 'prevtab' : 'nexttab';
       else if (k === 'pageup') combo = 'prevtab';
       else if (k === 'pagedown') combo = 'nexttab';
@@ -1157,6 +1160,41 @@
       post({ t: 'key', k: combo });
     }
   }, true);
+
+  // ---------- uspávání karet ----------
+  // Ferrox uspí kartu, kterou dlouho nikdo neotevřel. Rozepsaný formulář a hrající zvuk nebo
+  // video tomu zabrání; při schování stránky se pošle, kam je odrolovaná.
+  if (window.top === window && /^https?:/.test(location.protocol)) {
+    let dirty = false, media = false, last = false;
+    const report = () => {
+      const busy = dirty || media;
+      if (busy !== last) { last = busy; post({ t: 'busy', on: busy }); }
+    };
+    addEventListener('input', (e) => {
+      const el = (e.composedPath && e.composedPath()[0]) || e.target;
+      if (!e.isTrusted || !el || dirty) return;
+      const text = el.tagName === 'TEXTAREA' || el.isContentEditable
+        || (el.tagName === 'INPUT' && !/^(search|checkbox|radio|range|color|submit|button)$/i.test(el.type || ''));
+      if (text) { dirty = true; report(); }
+    }, true);
+    addEventListener('submit', () => { dirty = false; report(); }, true);
+    const checkMedia = () => {
+      media = [...document.querySelectorAll('video,audio')].some((m) => !m.paused && !m.ended && !m.muted && m.volume > 0);
+      report();
+    };
+    for (const ev of ['playing', 'pause', 'ended', 'volumechange', 'emptied']) addEventListener(ev, checkMedia, true);
+    let sentY = 0;
+    const sendY = () => {
+      const y = Math.round(window.scrollY || 0);
+      if (y !== sentY) { sentY = y; post({ t: 'scroll', y }); }
+    };
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') sendY(); });
+    // Servo schování stránky neohlásí → poslat, jakmile se posouvání zastaví
+    if (window.__ferroxQ) {
+      let timer = 0;
+      addEventListener('scroll', () => { clearTimeout(timer); timer = setTimeout(sendY, 500); }, { passive: true });
+    }
+  }
 
   // ---------- myš: odkaz do nové karty ----------
   // prostřední tlačítko nebo Ctrl/⌘+klik na odkaz → nová karta na pozadí (Shift = rovnou přepnout)

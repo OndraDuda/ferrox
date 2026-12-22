@@ -14,6 +14,7 @@
 #[cfg(not(windows))]
 mod cb_block;
 mod crypto;
+mod instance;
 mod pages;
 mod passwords;
 mod servo_engine;
@@ -101,6 +102,11 @@ pub enum UserEvent {
     UpdateReady(String, PathBuf),
     /// okno přes Tor: průběh připojování k síti Tor
     TorStatus(tor::Status),
+    /// odkaz od dalšího spuštění Ferroxu (výchozí prohlížeč); `None` = jen ukázat okno
+    External(Option<String>),
+    /// karta v systémovém enginu začala / přestala hrát zvuk
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    Audio(u32, bool),
 }
 
 // ---------------------------------------------------------------- karty
@@ -108,6 +114,8 @@ pub enum UserEvent {
 enum View {
     Servo(servo::WebView),
     System(WebView),
+    /// uspaná karta: žádná stránka v paměti, načte se až po kliknutí (engine, ve kterém byla)
+    Asleep(EngineKind),
 }
 
 struct Tab {
@@ -120,13 +128,50 @@ struct Tab {
     can_forward: bool,
     /// kdy se naposledy načítala stránka (Servo: jak často se ptát na zprávy ze stránky)
     active_until: Instant,
+    /// připnutá karta: adresa, pod kterou je uložená v nastavení
+    pinned: Option<String>,
+    /// kdy byla karta naposledy vidět (podle toho se uspává)
+    last_used: Instant,
+    /// rozepsaný formulář nebo hrající médium → neuspávat
+    busy: bool,
+    audio: bool,
+    muted: bool,
+    /// kam byla stránka odrolovaná; po probuzení se tam vrátí
+    scroll_y: f64,
+    restore_scroll: bool,
 }
 
 impl Tab {
+    fn new(id: u32, view: View, url: &str, title: String) -> Self {
+        let loading = !matches!(view, View::Asleep(_));
+        Self {
+            id,
+            view,
+            title,
+            url: url.into(),
+            loading,
+            can_back: false,
+            can_forward: false,
+            active_until: Instant::now() + Duration::from_secs(20),
+            pinned: None,
+            last_used: Instant::now(),
+            busy: false,
+            audio: false,
+            muted: false,
+            scroll_y: 0.0,
+            restore_scroll: false,
+        }
+    }
+
+    fn asleep(&self) -> bool {
+        matches!(self.view, View::Asleep(_))
+    }
+
     fn kind(&self) -> EngineKind {
         match self.view {
             View::Servo(_) => EngineKind::Servo,
             View::System(_) => EngineKind::System,
+            View::Asleep(kind) => kind,
         }
     }
 }
@@ -199,6 +244,10 @@ struct Browser {
     tor_status: tor::Status,
     /// karty otevřené na pozadí: (ze které karty, naposledy otevřená) – kam zařadit další
     bg_after: Option<(u32, u32)>,
+    /// další okno (karta vytažená z lišty, Ctrl+N): neukládá otevřené karty, ty patří hlavnímu
+    secondary: bool,
+    /// kdy se naposledy hledaly karty k uspání
+    sleep_check: Instant,
     /// plynulé posouvání kolečkem v Servu: zbývající posun (px), kde a kdy byl poslední krok
     scroll_rem: (f64, f64),
     scroll_at: (f32, f32),
@@ -356,6 +405,10 @@ impl Browser {
         let bounds = self.content_bounds();
 
         let tor_port = self.tor_port;
+        #[cfg(target_os = "linux")]
+        let protocol_registered = {
+            self.web_context.is_custom_protocol_registered("ferrox")
+        };
         let builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
             .with_bounds(bounds)
             .with_visible(false)
@@ -399,35 +452,41 @@ impl Browser {
             .with_download_completed_handler(move |url, path, ok| {
                 let path = path.map(|p| p.display().to_string());
                 let _ = p_dl_done.send_event(UserEvent::SysDownloadDone(url, path, ok));
-            })
-            .with_custom_protocol("ferrox".into(), move |_id, req| {
-                // jen skutečné interní stránky a jen jako dokument (ne <img>/fetch z cizího webu –
-                // na Windows jde sem vše na http://ferrox.*)
-                let dest_ok = req
-                    .headers()
-                    .get("sec-fetch-dest")
-                    .and_then(|v| v.to_str().ok())
-                    .is_none_or(|d| d.eq_ignore_ascii_case("document"));
-                let page = match internal_page(&req.uri().to_string()) {
-                    Some(p) if dest_ok => p,
-                    _ => {
-                        return Response::builder()
-                            .status(404)
-                            .header("Content-Type", "text/plain; charset=utf-8")
-                            .body(Cow::Borrowed(&b"Not found"[..]))
-                            .unwrap();
-                    }
-                };
-                let html = pages::render(&page, &lock(&store), total.load(Ordering::Relaxed), EngineKind::System);
-                Response::builder()
-                    .header("Content-Type", "text/html; charset=utf-8")
-                    .header("Cache-Control", "no-store")
-                    .header("X-Frame-Options", "DENY")
-                    .header("Content-Security-Policy", "frame-ancestors 'none'")
-                    .header("X-Content-Type-Options", "nosniff")
-                    .body(Cow::Owned(html.into_bytes()))
-                    .unwrap()
             });
+        let protocol = move |_id: wry::WebViewId, req: Request<Vec<u8>>| {
+            // jen skutečné interní stránky a jen jako dokument (ne <img>/fetch z cizího webu –
+            // na Windows jde sem vše na http://ferrox.*)
+            let dest_ok = req
+                .headers()
+                .get("sec-fetch-dest")
+                .and_then(|v| v.to_str().ok())
+                .is_none_or(|d| d.eq_ignore_ascii_case("document"));
+            let page = match internal_page(&req.uri().to_string()) {
+                Some(p) if dest_ok => p,
+                _ => {
+                    return Response::builder()
+                        .status(404)
+                        .header("Content-Type", "text/plain; charset=utf-8")
+                        .body(Cow::Borrowed(&b"Not found"[..]))
+                        .unwrap();
+                }
+            };
+            let html = pages::render(&page, &lock(&store), total.load(Ordering::Relaxed), EngineKind::System);
+            Response::builder()
+                .header("Content-Type", "text/html; charset=utf-8")
+                .header("Cache-Control", "no-store")
+                .header("X-Frame-Options", "DENY")
+                .header("Content-Security-Policy", "frame-ancestors 'none'")
+                .header("X-Content-Type-Options", "nosniff")
+                .body(Cow::Owned(html.into_bytes()))
+                .unwrap()
+        };
+        // Linux: protokol patří společnému kontextu, ne kartě – podruhé by se karta nevytvořila
+        #[cfg(target_os = "linux")]
+        let registered = protocol_registered;
+        #[cfg(not(target_os = "linux"))]
+        let registered = false;
+        let builder = if registered { builder } else { builder.with_custom_protocol("ferrox".into(), protocol) };
 
         // macOS: WKWebView se jinak nepředstavuje jako Safari a Google pak odmítne přihlášení
         #[cfg(target_os = "macos")]
@@ -508,6 +567,12 @@ impl Browser {
         #[cfg(windows)]
         {
             let p = self.proxy.clone();
+            if let Err(e) = win_block::on_audio(&webview, move |on| {
+                let _ = p.send_event(UserEvent::Audio(id, on));
+            }) {
+                eprintln!("[zvuk] ikona zvuku nepůjde: {e}");
+            }
+            let p = self.proxy.clone();
             if let Err(e) = win_block::on_fullscreen(&webview, move |on| {
                 let _ = p.send_event(UserEvent::HtmlFullscreen(id, on));
             }) {
@@ -530,6 +595,10 @@ impl Browser {
             wk.connect_leave_fullscreen(move |_| {
                 let _ = p.send_event(UserEvent::HtmlFullscreen(id, false));
                 true
+            });
+            let p = self.proxy.clone();
+            wk.connect_is_playing_audio_notify(move |wk| {
+                let _ = p.send_event(UserEvent::Audio(id, wk.is_playing_audio()));
             });
         }
         #[cfg(not(windows))]
@@ -581,23 +650,280 @@ impl Browser {
             self.bg_after = Some((self.active, id));
             after.map_or(self.tabs.len(), |i| i + 1)
         };
-        self.tabs.insert(at, Tab {
-            id,
-            view,
-            title: if is_newtab(url) { "Nová karta".into() } else { url.into() },
-            url: url.into(),
-            loading: true,
-            can_back: false,
-            can_forward: false,
-            active_until: Instant::now() + Duration::from_secs(20),
-        });
-        if activate || self.tabs.len() == 1 {
+        // připnuté karty jsou vždycky první
+        let at = at.max(self.pinned_count());
+        let title = if is_newtab(url) { "Nová karta".into() } else { url.into() };
+        self.tabs.insert(at, Tab::new(id, view, url, title));
+        if activate || self.active_tab().is_none() {
             self.switch_tab(id);
             if is_newtab(url) {
                 self.focus_url_bar();
             }
         } else {
             self.push_state();
+        }
+    }
+
+    fn pinned_count(&self) -> usize {
+        self.tabs.iter().take_while(|t| t.pinned.is_some()).count()
+    }
+
+    /// Přidá uspanou kartu na konec (obnovení po spuštění): je hned vidět v liště, stránka se
+    /// načte až po kliknutí. Start s 30 kartami je tak stejně rychlý jako s jednou.
+    fn add_asleep(&mut self, url: &str, title: &str) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let title = match internal_page(url) {
+            Some(page) => page_title(&page).to_string(),
+            None if title.trim().is_empty() => host_of(url),
+            None => title.to_string(),
+        };
+        let kind = self.route(url);
+        self.shields.tab_host.borrow_mut().insert(id, host_of(url));
+        self.tabs.push(Tab::new(id, View::Asleep(kind), url, title));
+        id
+    }
+
+    /// Probudí uspanou kartu (načte její stránku).
+    fn wake_tab(&mut self, id: u32) {
+        let Some(url) = self.tab(id).filter(|t| t.asleep()).map(|t| t.url.clone()) else { return };
+        let kind = self.route(&url);
+        let Some(view) = self.make_view(id, &url, kind) else { return };
+        if let Some(tab) = self.tab_mut(id) {
+            tab.view = view;
+            tab.loading = true;
+            tab.restore_scroll = tab.scroll_y > 0.0;
+            tab.active_until = Instant::now() + Duration::from_secs(20);
+        }
+        let muted = self.tab(id).is_some_and(|t| t.muted);
+        if muted {
+            self.set_muted(id, true);
+        }
+    }
+
+    /// Uspí kartu: zavře její stránku a uvolní paměť. V liště zůstane, po kliknutí se načte znovu.
+    fn sleep_tab(&mut self, id: u32) -> bool {
+        if id == self.active || self.tab(id).is_none_or(|t| t.asleep()) {
+            return false;
+        }
+        self.pending.retain(|_, (tab, _)| *tab != id);
+        self.login_nonce.remove(&id);
+        self.prev_nonce.remove(&id);
+        #[cfg(not(windows))]
+        self.blocker.unregister(id);
+        if let Some(tab) = self.tab_mut(id) {
+            tab.view = View::Asleep(tab.kind());
+            tab.loading = false;
+            tab.busy = false;
+            tab.audio = false;
+            tab.can_back = false;
+            tab.can_forward = false;
+        }
+        true
+    }
+
+    /// Jednou za chvíli uspí karty, které dlouho nikdo neotevřel (Nastavení → Paměť).
+    fn sleep_idle_tabs(&mut self) {
+        if self.sleep_check.elapsed() < Duration::from_secs(30) {
+            return;
+        }
+        self.sleep_check = Instant::now();
+        let limit = {
+            let d = lock(&self.store);
+            // běžící stahování patří ke kartě, zavřením stránky by se přerušilo
+            if d.settings.sleep_minutes == 0 || d.active_downloads() > 0 {
+                return;
+            }
+            Duration::from_secs(u64::from(d.settings.sleep_minutes) * 60)
+        };
+        let idle: Vec<u32> = self
+            .tabs
+            .iter()
+            .filter(|t| {
+                t.id != self.active
+                    && !t.asleep()
+                    && t.pinned.is_none()
+                    && !t.loading
+                    && !t.busy
+                    && !t.audio
+                    && t.last_used.elapsed() >= limit
+            })
+            .map(|t| t.id)
+            .collect();
+        let mut any = false;
+        for id in idle {
+            any |= self.sleep_tab(id);
+        }
+        if any {
+            self.push_state();
+        }
+    }
+
+    /// Ztlumí / zapne zvuk karty. Umí to systémový engine na Windows a Linuxu.
+    fn set_muted(&mut self, id: u32, muted: bool) {
+        let done = match self.tab(id).map(|t| &t.view) {
+            #[cfg(windows)]
+            Some(View::System(wv)) => win_block::set_muted(wv, muted).is_ok(),
+            #[cfg(target_os = "linux")]
+            Some(View::System(wv)) => {
+                use webkit2gtk::WebViewExt;
+                use wry::WebViewExtUnix;
+                wv.webview().set_is_muted(muted);
+                true
+            }
+            _ => false,
+        };
+        if let (true, Some(tab)) = (done, self.tab_mut(id)) {
+            tab.muted = muted;
+        }
+    }
+
+    /// Připne / odepne kartu. Připnuté jsou vlevo jako ikona a otevřou se při každém spuštění.
+    fn toggle_pin(&mut self, id: u32) {
+        let Some(from) = self.tabs.iter().position(|t| t.id == id) else { return };
+        let count = self.pinned_count();
+        let mut tab = self.tabs.remove(from);
+        match tab.pinned.take() {
+            Some(url) => {
+                self.tabs.insert(count - 1, tab);
+                if !store::is_private() {
+                    lock(&self.store).settings.pinned.retain(|p| p.url != url);
+                }
+            }
+            None => {
+                let url = match internal_page(&tab.url) {
+                    Some(page) => format!("ferrox://{page}"),
+                    None => tab.url.clone(),
+                };
+                if is_newtab(&url) {
+                    self.tabs.insert(from, tab);
+                    self.toast("Novou kartu připnout nejde – nejdřív v ní otevři nějaký web");
+                    return;
+                }
+                tab.pinned = Some(url.clone());
+                let mut d = lock(&self.store);
+                d.settings.pinned.retain(|p| p.url != url);
+                d.settings.pinned.push(store::Bookmark { title: tab.title.clone(), url });
+                drop(d);
+                self.tabs.insert(count, tab);
+            }
+        }
+        self.save_settings();
+        self.push_state();
+    }
+
+    /// Pořadí připnutých karet v nastavení podle lišty.
+    fn save_pinned_order(&mut self) {
+        let order: Vec<String> = self.tabs.iter().filter_map(|t| t.pinned.clone()).collect();
+        lock(&self.store)
+            .settings
+            .pinned
+            .sort_by_key(|p| order.iter().position(|u| *u == p.url).unwrap_or(usize::MAX));
+        self.save_settings();
+    }
+
+    /// Zavření karty uživatelem. Připnutou kartu omylem zavřít nejde. `false` = konec aplikace.
+    fn user_close(&mut self, id: u32) -> bool {
+        if self.tab(id).is_some_and(|t| t.pinned.is_some()) {
+            self.toast("Karta je připnutá – odepneš ji pravým tlačítkem");
+            return true;
+        }
+        self.close_tab(id)
+    }
+
+    /// Akce z nabídky karty (pravé tlačítko na kartě v liště).
+    fn tab_action(&mut self, id: u32, action: &str) -> bool {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == id) else { return true };
+        match action {
+            "pin" => self.toggle_pin(id),
+            "mute" => {
+                let muted = self.tabs[idx].muted;
+                self.set_muted(id, !muted);
+                self.push_state();
+            }
+            "reload" => {
+                if self.tabs[idx].asleep() {
+                    self.wake_tab(id);
+                    self.push_state();
+                } else {
+                    self.reload_tab(id);
+                }
+            }
+            "sleep" => {
+                if self.sleep_tab(id) {
+                    self.push_state();
+                }
+            }
+            "duplicate" => {
+                self.switch_tab(id);
+                return self.command("duplicate");
+            }
+            "window" => return self.detach_tab(id),
+            "close" => return self.user_close(id),
+            "others" | "right" => {
+                let ids: Vec<u32> = self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, t)| t.id != id && t.pinned.is_none() && (action == "others" || *i > idx))
+                    .map(|(_, t)| t.id)
+                    .collect();
+                if ids.is_empty() {
+                    return true;
+                }
+                // nejdřív přejít na kartu, která zůstane (jinak by se při zavírání probouzely ostatní)
+                if ids.contains(&self.active) {
+                    self.switch_tab(id);
+                }
+                let n = ids.len();
+                for id in ids {
+                    self.close_tab(id);
+                }
+                self.toast(&match n {
+                    1 => "Zavřena 1 karta – Ctrl+Shift+T ji vrátí".to_string(),
+                    2..=4 => format!("Zavřeny {n} karty – Ctrl+Shift+T je vrátí"),
+                    _ => format!("Zavřeno {n} karet – Ctrl+Shift+T je vrátí"),
+                });
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Otevře kartu ve vlastním okně (nový proces Ferroxu se stejnou adresou).
+    fn detach_tab(&mut self, id: u32) -> bool {
+        if self.tabs.len() < 2 {
+            return true;
+        }
+        let Some(tab) = self.tab(id) else { return true };
+        let (url, pinned) = (tab.url.clone(), tab.pinned.is_some());
+        // interní stránky jako `ferrox://historie` (ne adresa konkrétního enginu)
+        let url = if is_newtab(&url) {
+            None
+        } else if let Some(page) = internal_page(&url) {
+            Some(format!("ferrox://{page}"))
+        } else {
+            Some(url)
+        };
+        match spawn_window(self.window_mode(), url.as_deref()) {
+            Ok(()) if pinned => true,
+            Ok(()) => self.close_tab(id),
+            Err(e) => {
+                eprintln!("[okno] {e}");
+                self.toast("Nové okno se nepodařilo otevřít");
+                true
+            }
+        }
+    }
+
+    /// Přepínač pro nové okno stejného typu, jako je tohle.
+    fn window_mode(&self) -> &'static str {
+        if self.tor_port.is_some() {
+            "--tor"
+        } else if store::is_private() {
+            "--private"
+        } else {
+            "--window"
         }
     }
 
@@ -627,6 +953,7 @@ impl Browser {
                         wv.set_focused(false);
                     }
                 }
+                View::Asleep(_) => {}
             }
         }
         if let Some(servo) = &self.servo {
@@ -643,7 +970,14 @@ impl Browser {
         if self.page_fullscreen.is_some_and(|f| f != id) && self.fullscreen {
             self.toggle_fullscreen();
         }
+        let previous = self.active;
+        if let Some(tab) = self.tab_mut(previous) {
+            tab.last_used = Instant::now();
+            // Servo: ještě chvíli vyzvedávat zprávy (stránka při schování pošle, kam je odrolovaná)
+            tab.active_until = tab.active_until.max(Instant::now() + Duration::from_secs(2));
+        }
         self.active = id;
+        self.wake_tab(id);
         self.dismiss_controls();
         self.apply_visibility();
         if let Some(tab) = self.active_tab() {
@@ -652,6 +986,7 @@ impl Browser {
                     let _ = wv.focus();
                 }
                 View::Servo(_) => self.focus_content(),
+                View::Asleep(_) => {}
             }
         }
         self.push_state();
@@ -825,13 +1160,18 @@ impl Browser {
                     "loading": t.loading,
                     "active": t.id == self.active,
                     "engine": t.kind(),
+                    "pinned": t.pinned.is_some(),
+                    "asleep": t.asleep(),
+                    "audio": t.audio,
+                    "muted": t.muted,
+                    "canMute": cfg!(not(target_os = "macos")) && matches!(t.view, View::System(_)),
                 })
             })
             .collect();
 
         let (can_back, can_forward) = match &tab.view {
             View::System(wv) => (wv.can_go_back().unwrap_or(false), wv.can_go_forward().unwrap_or(false)),
-            View::Servo(_) => (tab.can_back, tab.can_forward),
+            View::Servo(_) | View::Asleep(_) => (tab.can_back, tab.can_forward),
         };
 
         let state = json!({
@@ -875,9 +1215,10 @@ impl Browser {
         let session = self.session_snapshot();
         let mut d = lock(&self.store);
         // (po zavření poslední karty zůstane seznam z doby před zavřením)
-        if !session.0.is_empty() {
+        if !session.0.is_empty() && !self.secondary {
             d.settings.last_active = session.1;
             d.settings.last_tabs = session.0;
+            d.settings.last_titles = self.session_tabs().map(|t| t.title.clone()).collect();
         }
         d.settings.shields_disabled = self.shields.disabled_hosts.borrow().iter().cloned().collect();
         d.settings.total_blocked = self.total_blocked.load(Ordering::Relaxed);
@@ -885,14 +1226,30 @@ impl Browser {
         d.save_settings();
     }
 
+    /// Karty, které se ukládají pro obnovení (připnuté mají vlastní seznam v nastavení).
+    fn session_tabs(&self) -> impl Iterator<Item = &Tab> {
+        self.tabs.iter().filter(|t| !t.url.is_empty() && t.pinned.is_none())
+    }
+
+    /// Jiné okno Ferroxu mezitím něco uložilo → převzít to (historie, záložky, hesla, štíty).
+    fn sync_data(&mut self) {
+        let (total, disabled) = {
+            let mut d = lock(&self.store);
+            if !d.sync() {
+                return;
+            }
+            (d.settings.total_blocked, d.settings.shields_disabled.clone())
+        };
+        self.total_blocked.fetch_max(total, Ordering::Relaxed);
+        *self.shields.disabled_hosts.borrow_mut() = disabled.into_iter().collect();
+        self.push_state();
+    }
+
     /// Karty pro obnovení po spuštění: adresy v pořadí + pořadí aktivní karty.
     fn session_snapshot(&self) -> (Vec<String>, usize) {
         let mut urls = Vec::new();
         let mut active = 0;
-        for t in &self.tabs {
-            if t.url.is_empty() {
-                continue;
-            }
+        for t in self.session_tabs() {
             if t.id == self.active {
                 active = urls.len();
             }
@@ -903,7 +1260,7 @@ impl Browser {
 
     /// Průběžné ukládání otevřených karet (každých pár sekund, jen když se něco změnilo).
     fn autosave_session(&mut self) {
-        if store::is_private() || self.session_check.elapsed() < Duration::from_secs(4) {
+        if store::is_private() || self.secondary || self.session_check.elapsed() < Duration::from_secs(4) {
             return;
         }
         self.session_check = Instant::now();
@@ -916,32 +1273,34 @@ impl Browser {
             return;
         }
         self.session_saved = snap;
+        self.sync_data();
         self.save_settings();
     }
 
-    /// Otevře karty z minula (Nastavení → Při spuštění). Vrací false, když nebylo co obnovit.
+    /// Otevře karty z minula (Nastavení → Při spuštění). Načte se jen ta, která byla aktivní,
+    /// ostatní čekají uspané. Vrací false, když nebylo co obnovit.
     fn restore_session(&mut self, urls: Vec<String>, active: usize) -> bool {
         if urls.is_empty() {
             return false;
         }
+        let titles = lock(&self.store).settings.last_titles.clone();
         let mut ids = Vec::new();
-        for url in urls.iter().take(30) {
-            self.new_tab(url, false);
-            if let Some(t) = self.tabs.last() {
-                ids.push(t.id);
-            }
+        for (i, url) in urls.iter().enumerate().take(200) {
+            ids.push(self.add_asleep(url, titles.get(i).map_or("", String::as_str)));
         }
-        match ids.get(active).or(ids.last()) {
-            Some(&id) => {
-                self.switch_tab(id);
-                true
-            }
-            None => {
-                // nic se nepodařilo otevřít → aspoň nová karta, ať okno není prázdné
-                if self.tabs.is_empty() {
-                    self.new_tab("ferrox://newtab", true);
-                }
-                false
+        if let Some(&id) = ids.get(active).or(ids.last()) {
+            self.switch_tab(id);
+        }
+        true
+    }
+
+    /// Připnuté karty z nastavení (uspané, vlevo).
+    fn open_pinned(&mut self) {
+        let list = lock(&self.store).settings.pinned.clone();
+        for p in list {
+            let id = self.add_asleep(&p.url, &p.title);
+            if let Some(tab) = self.tab_mut(id) {
+                tab.pinned = Some(p.url);
             }
         }
     }
@@ -975,6 +1334,7 @@ impl Browser {
                         wv.load(u);
                     }
                 }
+                View::Asleep(_) => {}
             }
         }
         if current == EngineKind::Servo {
@@ -1002,12 +1362,17 @@ impl Browser {
     }
 
     fn reload_active(&self) {
-        if let Some(tab) = self.active_tab() {
+        self.reload_tab(self.active);
+    }
+
+    fn reload_tab(&self, id: u32) {
+        if let Some(tab) = self.tab(id) {
             match &tab.view {
                 View::System(wv) => {
                     let _ = wv.reload();
                 }
                 View::Servo(wv) => wv.reload(),
+                View::Asleep(_) => {}
             }
         }
     }
@@ -1132,7 +1497,17 @@ impl Browser {
     fn command(&mut self, cmd: &str) -> bool {
         match cmd {
             "newtab" => self.new_tab("ferrox://newtab", true),
-            "closetab" => return self.close_tab(self.active),
+            "closetab" => return self.user_close(self.active),
+            "window" => {
+                if self.last_private.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+                    return true;
+                }
+                self.last_private = Some(Instant::now());
+                if let Err(e) = spawn_window(self.window_mode(), None) {
+                    eprintln!("[okno] {e}");
+                    self.toast("Nové okno se nepodařilo otevřít");
+                }
+            }
             "nexttab" => self.cycle_tab(1),
             "prevtab" => self.cycle_tab(-1),
             "reopentab" => self.reopen_closed_tab(),
@@ -1165,6 +1540,7 @@ impl Browser {
                         View::Servo(wv) => {
                             wv.go_back(1);
                         }
+                        View::Asleep(_) => {}
                     }
                 }
             }
@@ -1177,6 +1553,7 @@ impl Browser {
                         View::Servo(wv) => {
                             wv.go_forward(1);
                         }
+                        View::Asleep(_) => {}
                     }
                 }
             }
@@ -1219,7 +1596,7 @@ impl Browser {
                     let _ = wv.print();
                 }
                 Some(View::Servo(_)) => self.toast("Tisk zatím umí jen systémový engine – přepni kartu na něj (ikona vedle adresy)"),
-                None => {}
+                Some(View::Asleep(_)) | None => {}
             },
             "devtools" => match self.active_tab() {
                 Some(Tab { view: View::System(wv), .. }) => wv.open_devtools(),
@@ -1245,8 +1622,9 @@ impl Browser {
                 // (stránka si tak nemůže sama zapnout celou obrazovku, vypnout štíty apod.)
                 const PAGE_KEYS: &[&str] = &[
                     "newtab", "closetab", "back", "forward", "focusurl", "reload", "prevtab", "nexttab",
-                    "home", "fullscreen", "devtools", "reopentab", "private", "tor", "print", "reader", "tab1", "tab2", "tab3", "tab4",
-                    "tab5", "tab6", "tab7", "tab8", "tab9",
+                    "home", "fullscreen", "devtools", "reopentab", "private", "tor", "window", "print", "reader",
+                    "bookmark", "history", "downloads",
+                    "tab1", "tab2", "tab3", "tab4", "tab5", "tab6", "tab7", "tab8", "tab9",
                 ];
                 let k = msg["k"].as_str().unwrap_or("");
                 if id != self.active || !PAGE_KEYS.contains(&k) {
@@ -1283,6 +1661,20 @@ impl Browser {
                     self.new_tab(&url, msg["bg"].as_bool() == Some(false));
                 }
                 return true;
+            }
+            // rozepsaný formulář / hrající médium → kartu neuspávat
+            "busy" => {
+                let on = msg["on"].as_bool().unwrap_or(false);
+                if let Some(tab) = self.tab_mut(id) {
+                    tab.busy = on;
+                }
+            }
+            // stránka se schovala: kam je odrolovaná (po probuzení se tam karta vrátí)
+            "scroll" => {
+                let y = msg["y"].as_f64().filter(|y| y.is_finite() && *y >= 0.0).unwrap_or(0.0);
+                if let Some(tab) = self.tab_mut(id) {
+                    tab.scroll_y = y;
+                }
             }
             // stránka v Servu nefunguje (chybí jí funkce prohlížeče / zůstala prázdná) → systémový engine
             "servo_broken" => {
@@ -1454,6 +1846,7 @@ impl Browser {
         if let Some(id) = self.tabs.iter().find(|t| internal_page(&t.url).as_deref() == Some("hesla")).map(|t| t.id) {
             if let Some(tab) = self.tab(id) {
                 match &tab.view {
+                    View::Asleep(_) => {}
                     View::System(wv) => {
                         let _ = wv.reload();
                     }
@@ -1496,12 +1889,20 @@ impl Browser {
             self.toast("Žádná aktualizace není připravená");
             return true;
         };
+        // nová verze se může spustit dřív, než tahle skončí – nesmí jí předat svoje okno
+        let listening = !store::is_private() && !self.secondary && !cfg!(target_os = "macos");
+        if listening {
+            instance::close();
+        }
         match updater::install(&path) {
             Ok(()) => {
                 eprintln!("[aktualizace] instaluji verzi {version}");
                 false
             }
             Err(e) => {
+                if listening {
+                    listen_external(&self.proxy);
+                }
                 self.update = None;
                 self.push_state();
                 self.toast(&e);
@@ -1600,6 +2001,7 @@ impl Browser {
                     let _ = wv.evaluate_script(js);
                 }
                 View::Servo(wv) => wv.evaluate_javascript(js, |_| {}),
+                View::Asleep(_) => {}
             }
         }
     }
@@ -1721,6 +2123,10 @@ impl Browser {
             // ---- Nastavení → Aktualizace
             "set_auto_update" | "check_update" | "install_update" if store::is_private() => {
                 self.toast("Aktualizace se řeší v běžném okně Ferroxu");
+            }
+            "set_sleep" => {
+                lock(&self.store).settings.sleep_minutes = msg["minutes"].as_u64().unwrap_or(60).min(24 * 60) as u32;
+                self.save_settings();
             }
             "set_restore_tabs" => {
                 lock(&self.store).settings.restore_tabs = msg["on"].as_bool().unwrap_or(false);
@@ -1889,8 +2295,12 @@ impl Browser {
                 if matches!(status, servo::LoadStatus::HeadParsed | servo::LoadStatus::Complete | servo::LoadStatus::Stopped) {
                     self.push_login_nonce(id);
                 }
+                if started {
+                    self.page_changed(id);
+                }
                 if matches!(status, servo::LoadStatus::Complete) {
                     self.record_history(id);
+                    self.restore_scroll(id);
                 }
                 self.push_state();
             }
@@ -1946,12 +2356,34 @@ impl Browser {
         true
     }
 
+    /// V kartě začíná nová stránka: rozepsaný formulář i hrající médium patřily té minulé.
+    fn page_changed(&mut self, id: u32) {
+        if let Some(tab) = self.tab_mut(id) {
+            tab.busy = false;
+            if !tab.restore_scroll {
+                tab.scroll_y = 0.0;
+            }
+        }
+    }
+
+    /// Probuzená karta se vrátí tam, kam byla odrolovaná.
+    fn restore_scroll(&mut self, id: u32) {
+        let Some(tab) = self.tab_mut(id) else { return };
+        if !std::mem::take(&mut tab.restore_scroll) {
+            return;
+        }
+        let y = tab.scroll_y;
+        // (podruhé po chvíli – stránka se mohla protáhnout až po načtení obrázků)
+        self.eval_in_tab(id, &format!("(()=>{{const y={y};scrollTo(0,y);setTimeout(()=>{{if(scrollY<y-60)scrollTo(0,y)}},700)}})()"));
+    }
+
     fn record_history(&mut self, id: u32) {
         let Some(tab) = self.tab(id) else { return };
         if is_internal(&tab.url) || !(tab.url.starts_with("http://") || tab.url.starts_with("https://")) {
             return;
         }
         let (url, title) = (tab.url.clone(), tab.title.clone());
+        self.sync_data();
         let mut d = lock(&self.store);
         d.add_history(&url, if title == url { "" } else { &title });
         d.save_history();
@@ -2186,6 +2618,11 @@ impl Browser {
         let mut poll = any.then(|| self.last_poll + self.poll_interval());
         if let Some(r) = self.relayout_at.first() {
             poll = Some(poll.map_or(*r, |p| p.min(*r)));
+        }
+        // uspávání: stačí se podívat jednou za minutu, a jen když je co uspat
+        if self.tabs.iter().any(|t| t.id != self.active && !t.asleep() && t.pinned.is_none()) {
+            let next = self.sleep_check + Duration::from_secs(60);
+            poll = Some(poll.map_or(next, |p| p.min(next)));
         }
         if self.servo_animating() || self.scroll_rem != (0.0, 0.0) {
             // snímek za snímkem podle monitoru (144 Hz monitor = 144 snímků za sekundu), dokud animace běží
@@ -2433,46 +2870,29 @@ impl Browser {
                     }
                     "closetab" => {
                         let id = msg["id"].as_u64().map(|i| i as u32).unwrap_or(self.active);
-                        return self.close_tab(id);
+                        return self.user_close(id);
                     }
-                    // karta vytažená z lišty → vlastní okno (nový proces Ferroxu se stejnou adresou)
-                    "detachtab" => {
+                    // karta vytažená z lišty → vlastní okno
+                    "detachtab" => return self.detach_tab(msg["id"].as_u64().unwrap_or(0) as u32),
+                    // nabídka karty (pravé tlačítko)
+                    "tabact" => {
                         let id = msg["id"].as_u64().unwrap_or(0) as u32;
-                        if self.tabs.len() < 2 {
-                            return true;
-                        }
-                        let Some(url) = self.tab(id).map(|t| t.url.clone()) else { return true };
-                        // interní stránky jako `ferrox://historie` (ne adresa konkrétního enginu)
-                        let url = if is_newtab(&url) || url.is_empty() {
-                            None
-                        } else if let Some(page) = internal_page(&url) {
-                            Some(format!("ferrox://{page}"))
-                        } else {
-                            Some(url)
-                        };
-                        let mode = if self.tor_port.is_some() {
-                            Some("--tor")
-                        } else if store::is_private() {
-                            Some("--private")
-                        } else {
-                            None
-                        };
-                        match spawn_window(mode, url.as_deref()) {
-                            Ok(()) => return self.close_tab(id),
-                            Err(e) => {
-                                eprintln!("[okno] {e}");
-                                self.toast("Nové okno se nepodařilo otevřít");
-                            }
-                        }
+                        return self.tab_action(id, msg["a"].as_str().unwrap_or(""));
                     }
                     // přetažení karty na jiné místo v liště
                     "movetab" => {
                         let (id, to) = (msg["id"].as_u64().unwrap_or(0) as u32, msg["to"].as_u64().unwrap_or(0) as usize);
                         if let Some(from) = self.tabs.iter().position(|t| t.id == id) {
-                            let to = to.min(self.tabs.len() - 1);
+                            // připnuté karty zůstávají vlevo, ostatní za nimi
+                            let count = self.pinned_count();
+                            let pinned = self.tabs[from].pinned.is_some();
+                            let to = if pinned { to.min(count - 1) } else { to.clamp(count, self.tabs.len() - 1) };
                             if from != to {
                                 let tab = self.tabs.remove(from);
                                 self.tabs.insert(to, tab);
+                                if pinned {
+                                    self.save_pinned_order();
+                                }
                             }
                             self.push_state();
                         }
@@ -2557,9 +2977,11 @@ impl Browser {
                 if started {
                     self.rotate_login_nonce(id);
                     self.push_login_nonce(id);
+                    self.page_changed(id);
                 } else {
                     self.push_login_nonce(id);
                     self.record_history(id);
+                    self.restore_scroll(id);
                 }
                 self.push_state();
             }
@@ -2579,6 +3001,17 @@ impl Browser {
             }
 
             UserEvent::OpenTab(url) => self.new_tab(&url, true),
+            UserEvent::External(url) => {
+                self.new_tab(url.as_deref().unwrap_or("ferrox://newtab"), true);
+                self.window.set_minimized(false);
+                self.window.set_focus();
+            }
+            UserEvent::Audio(id, on) => {
+                if let Some(tab) = self.tab_mut(id) {
+                    tab.audio = on;
+                }
+                self.push_state();
+            }
 
             UserEvent::FiltersDownloaded => {
                 *self.shields.engine.borrow_mut() = Some(shields::rebuild_engine());
@@ -2715,20 +3148,18 @@ fn page_title(page: &str) -> &'static str {
 
 /// Spustí nový proces Ferroxu jako anonymní okno (`tor` = okno přes Tor).
 fn spawn_private_window(tor: bool) -> std::io::Result<()> {
-    spawn_window(Some(if tor { "--tor" } else { "--private" }), None)
+    spawn_window(if tor { "--tor" } else { "--private" }, None)
 }
 
-/// Spustí nové okno Ferroxu (`mode` = `--private` / `--tor`), volitelně rovnou s adresou.
-fn spawn_window(mode: Option<&str>, url: Option<&str>) -> std::io::Result<()> {
+/// Spustí nové okno Ferroxu (`mode` = `--window` / `--private` / `--tor`), volitelně rovnou s adresou.
+fn spawn_window(mode: &str, url: Option<&str>) -> std::io::Result<()> {
     // Linux AppImage: spustit znovu samotný AppImage (vnitřní soubory zmizí, až se tohle okno zavře)
     let exe = std::env::var_os("APPIMAGE")
         .map(PathBuf::from)
         .filter(|p| p.is_file())
         .map_or_else(std::env::current_exe, Ok)?;
     let mut cmd = std::process::Command::new(exe);
-    if let Some(mode) = mode {
-        cmd.arg(mode);
-    }
+    cmd.arg(mode);
     if let Some(url) = url {
         cmd.arg(url);
     }
@@ -2891,6 +3322,9 @@ fn shortcut(ev: &tao::event::KeyEvent, mods: ModifiersState) -> Option<&'static 
         if shift && ev.physical_key == C::KeyN {
             return Some("private");
         }
+        if !shift && ev.physical_key == C::KeyN {
+            return Some("window");
+        }
         if let Some(n) = tab_number_key(&ch) {
             return Some(TAB_CMDS[n - 1]);
         }
@@ -2926,6 +3360,31 @@ fn shortcut(ev: &tao::event::KeyEvent, mods: ModifiersState) -> Option<&'static 
         (Key::BrowserBack, _, _) => "back",
         (Key::BrowserForward, _, _) => "forward",
         _ => return None,
+    })
+}
+
+/// Odkazy z dalších spuštění Ferroxu (výchozí prohlížeč) otevírat v tomhle okně.
+fn listen_external(proxy: &EventLoopProxy<UserEvent>) {
+    let p = Mutex::new(proxy.clone());
+    instance::listen(move |url| {
+        if let Ok(p) = p.lock() {
+            let _ = p.send_event(UserEvent::External(url));
+        }
+    });
+}
+
+/// Adresa z příkazové řádky (např. `ferrox.exe https://seznam.cz`). Když je Ferrox výchozí
+/// prohlížeč, systém sem pošle odkaz nebo cestu k .html souboru.
+fn start_url(search: &str) -> Option<String> {
+    std::env::args().skip(1).find(|a| !a.starts_with("--")).map(|a| {
+        let path = Path::new(&a);
+        if path.is_file() {
+            let abs = path.canonicalize().unwrap_or(path.to_path_buf());
+            let s = abs.to_string_lossy().replace('\\', "/");
+            format!("file:///{}", s.trim_start_matches("//?/").trim_start_matches('/'))
+        } else {
+            resolve_input(&a, search)
+        }
     })
 }
 
@@ -3350,8 +3809,15 @@ fn main() -> wry::Result<()> {
         store::set_private();
     }
     clean_private_dirs();
+    // další okno (karta vytažená z lišty, Ctrl+N) – běží samostatně vedle hlavního
+    let secondary = std::env::args().skip(1).any(|a| a == "--window");
 
     let data = store::load();
+    let start = start_url(data.search_url());
+    // Ferrox už běží → odkaz převezme jeho okno (macOS tohle řeší systém)
+    if !private && !secondary && !cfg!(target_os = "macos") && instance::hand_over(start.as_deref()) {
+        return Ok(());
+    }
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
@@ -3403,6 +3869,10 @@ fn main() -> wry::Result<()> {
     #[cfg(target_os = "linux")]
     let builder = builder.with_decorations(false);
     let window = builder.build(&event_loop).expect("nepodařilo se vytvořit okno");
+
+    if !private && !secondary && !cfg!(target_os = "macos") {
+        listen_external(&proxy);
+    }
 
     // --- štíty: engine z uložených seznamů, aktualizace na pozadí
     let total_blocked = Arc::new(AtomicU64::new(data.settings.total_blocked));
@@ -3613,6 +4083,8 @@ fn main() -> wry::Result<()> {
         tor_port,
         tor_status: tor::Status::default(),
         bg_after: None,
+        secondary,
+        sleep_check: Instant::now(),
         relayout_at: Vec::new(),
         session_saved: (Vec::new(), 0),
         session_check: Instant::now(),
@@ -3634,31 +4106,21 @@ fn main() -> wry::Result<()> {
 
     browser.update_frame_interval();
 
-    // URL z příkazové řádky (např. `ferrox.exe https://seznam.cz`), jinak Nová karta
-    // (když je Ferrox výchozí prohlížeč, systém sem pošle odkaz nebo cestu k .html souboru)
-    let search = lock(&browser.store).search_url();
-    let start = std::env::args().skip(1).find(|a| !a.starts_with("--")).map(|a| {
-        let path = Path::new(&a);
-        if path.is_file() {
-            let abs = path.canonicalize().unwrap_or(path.to_path_buf());
-            let s = abs.to_string_lossy().replace('\\', "/");
-            format!("file:///{}", s.trim_start_matches("//?/").trim_start_matches('/'))
-        } else {
-            resolve_input(&a, search)
-        }
-    });
     // první rozvržení (okraj okna bez rámu, plocha Serva)
     browser.layout();
     // Nastavení → Při spuštění: karty z minula (ne v anonymním okně, ne když přišel odkaz)
     let restore = {
         let d = lock(&browser.store);
-        if start.is_none() && !private && d.settings.restore_tabs {
+        if start.is_none() && !private && !secondary && d.settings.restore_tabs {
             (d.settings.last_tabs.clone(), d.settings.last_active)
         } else {
             (Vec::new(), 0)
         }
     };
     browser.session_saved = restore.clone();
+    if !private && !secondary {
+        browser.open_pinned();
+    }
     let start = start.unwrap_or_else(|| "ferrox://newtab".to_string());
     if !restore.0.is_empty() {
         if cfg!(windows) {
@@ -3683,6 +4145,9 @@ fn main() -> wry::Result<()> {
                 WindowEvent::CloseRequested => keep = false,
                 WindowEvent::Focused(f) => {
                     browser.focused = f;
+                    if f {
+                        browser.sync_data();
+                    }
                     browser.wake_polling();
                 }
                 // přesun na jiný monitor (jiná obnovovací frekvence)
@@ -3775,6 +4240,7 @@ fn main() -> wry::Result<()> {
             Event::UserEvent(ev) => keep = browser.handle(ev),
             Event::MainEventsCleared => {
                 browser.autosave_session();
+                browser.sleep_idle_tabs();
                 // dorovnání rozvržení po změně velikosti okna
                 if browser.relayout_at.first().is_some_and(|t| Instant::now() >= *t) {
                     let now = Instant::now();
@@ -3814,6 +4280,10 @@ fn main() -> wry::Result<()> {
             _ => {}
         }
         if !keep {
+            if !private && !secondary {
+                instance::close();
+            }
+            browser.sync_data();
             browser.save_settings();
             if store::is_private() {
                 // zavřít stránky (uvolní složku) a smazat data anonymního okna
