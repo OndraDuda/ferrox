@@ -3,6 +3,17 @@
 Nejnovější verze je nahoře. Text pod nadpisem verze se ukáže v Nastavení → Aktualizace
 a jako popis vydání na GitHubu (OndraDuda/ferrox-releases).
 
+## 0.8.0
+- Hledání rovnou na webu: napiš „!yt lopata“ a otevře se YouTube, „!w Ostrava“ Wikipedie. Funguje i na nové kartě, celý seznam je v Nastavení → Vyhledávání
+- Adresní řádek počítá: „200+21%“, „(12+8)*3“ – výsledek se ukáže vpravo a jedním klikem je ve schránce
+- Když píšeš web, který už máš otevřený, Shift+Enter přepne na jeho kartu
+- Přiblížení stránky se pamatuje pro každý web a v adresním řádku je vidět, kolik je to procent (klik = zpět na 100 %)
+- Čistý odkaz: Ctrl+Shift+C nebo klik na zámek zkopíruje adresu bez sledovacích parametrů (utm, fbclid, si…)
+- QR do mobilu (nabídka karty): namíříš telefon na obrazovku a stránka se otevře v něm
+- Přeložit stránku do češtiny (nabídka karty, přes Překladač Google)
+- Video v malém okně nad ostatními programy (Alt+P, weby v systémovém enginu)
+- Oprava: po kliknutí na odkaz na nové kartě se v adresním řádku hned ukáže nová adresa
+
 ## 0.7.0
 - Uspávání karet: karta, kterou jsi hodinu neotevřel, uvolní paměť. V liště zůstane a po kliknutí se načte znovu na stejném místě. Neuspí se připnutá karta, hrající zvuk, rozepsaný formulář ani běžící stahování (Nastavení → Paměť)
 - Rychlý start i s desítkami karet: při obnovení karet z minula se načte jen ta poslední, ostatní až po kliknutí
