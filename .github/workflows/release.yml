@@ -136,7 +136,9 @@ jobs:
           path: dist/Ferrox-x86_64.AppImage
 
   macos:
-    runs-on: macos-latest
+    # Intel Mac: na macos-latest (Apple Silicon) GitHub často nemá volný počítač a úloha se po 15 min
+    # zruší. Balíček je i tak univerzální (Apple Silicon + Intel).
+    runs-on: macos-26-intel
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
