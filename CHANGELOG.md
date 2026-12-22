@@ -3,6 +3,19 @@
 Nejnovější verze je nahoře. Text pod nadpisem verze se ukáže v Nastavení → Aktualizace
 a jako popis vydání na GitHubu (OndraDuda/ferrox-releases).
 
+## 0.7.0
+- Uspávání karet: karta, kterou jsi hodinu neotevřel, uvolní paměť. V liště zůstane a po kliknutí se načte znovu na stejném místě. Neuspí se připnutá karta, hrající zvuk, rozepsaný formulář ani běžící stahování (Nastavení → Paměť)
+- Rychlý start i s desítkami karet: při obnovení karet z minula se načte jen ta poslední, ostatní až po kliknutí
+- Připnuté karty: zůstávají vlevo jako ikona, nejdou omylem zavřít a otevřou se při každém spuštění
+- Nabídka karty (pravé tlačítko na kartě): připnout, obnovit, zdvojit, ztlumit, uspat, do nového okna, zavřít ostatní, zavřít karty vpravo
+- Ikona reproduktoru na kartě, ze které jde zvuk; kliknutím ji ztlumíš (Windows a Linux)
+- Odkaz z jiné aplikace se otevře jako nová karta v běžícím Ferroxu, ne v dalším okně
+- Nové okno (Ctrl+N)
+- Oprava: dvě otevřená okna Ferroxu si už nepřepisují historii, záložky, hesla a nastavení
+- Oprava (Linux): v systémovém enginu jde otevřít víc karet než jedna
+- Anonymní okno už nestahuje ikony webů z cizího serveru
+- Oprava: Ctrl+D (záložka), Ctrl+H (historie) a Ctrl+J (stažené) fungují i ze stránky v systémovém enginu
+
 ## 0.6.0
 - Okno přes Tor (Alt+Shift+N, pravým tlačítkem na ikonu anonymního okna, nebo Nastavení → Soukromí): anonymní okno, které posílá veškerý provoz přes síť Tor. Tor je přímo ve Ferroxu (Arti, napsaný v Rustu), nic se neinstaluje; fungují i adresy .onion
 - Okno přes Tor hlídá úniky: adresy se překládají až v Toru, WebRTC neprozradí IP, ikony webů se nestahují a nic se neukládá. Stav připojení ukazuje odznak „Tor“ v liště, na nové kartě je odkaz na ověření připojení
