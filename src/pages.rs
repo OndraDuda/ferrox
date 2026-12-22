@@ -288,6 +288,7 @@ fn page_data(page: &str, data: &Data, total_blocked: u64) -> serde_json::Value {
                 "webTheme": s.web_theme,
                 "restoreTabs": s.restore_tabs,
                 "sleepMinutes": s.sleep_minutes,
+                "bangs": crate::omni::BANGS.iter().map(|b| json!([b.0, b.1])).collect::<Vec<_>>(),
                 "update": crate::updater::status(),
                 "updateHistory": crate::updater::history().into_iter().rev().take(30).collect::<Vec<_>>(),
                 "changelog": crate::updater::changelog().into_iter().take(12).collect::<Vec<_>>(),

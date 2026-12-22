@@ -117,6 +117,9 @@ pub struct Settings {
     /// Připnuté karty (v pořadí zleva). Otevřou se při každém spuštění.
     #[serde(default)]
     pub pinned: Vec<Bookmark>,
+    /// Přiblížení stránek podle webu (host → násobek; 100 % se neukládá).
+    #[serde(default)]
+    pub zoom: HashMap<String, f64>,
     /// Po kolika minutách bez použití se karta uspí (uvolní paměť). 0 = nikdy.
     #[serde(default = "default_sleep")]
     pub sleep_minutes: u32,
@@ -154,6 +157,7 @@ impl Default for Settings {
             last_active: 0,
             last_titles: Vec::new(),
             pinned: Vec::new(),
+            zoom: HashMap::new(),
             sleep_minutes: default_sleep(),
         }
     }

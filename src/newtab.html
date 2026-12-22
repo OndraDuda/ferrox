@@ -327,6 +327,10 @@
     e.preventDefault();
     const v = e.target.q.value.trim();
     if (!v) return;
+    // zkratka hledání („!yt lopata“) – rozumí jí Ferrox, stejně jako v adresním řádku
+    if (/(^|\s)!\S/.test(v)) {
+      try { window.ipc.postMessage(JSON.stringify({ t: 'api', cmd: 'go', input: v, token: TOKEN })); return; } catch (_) {}
+    }
     if (!v.includes(' ') && /^(https?:\/\/)?[\w-]+(\.[\w-]+)*\.[a-z]{2,}(:\d+)?(\/\S*)?$/i.test(v)) {
       location.href = /^https?:\/\//i.test(v) ? v : 'https://' + v;
     } else {

@@ -15,6 +15,7 @@
 mod cb_block;
 mod crypto;
 mod instance;
+mod omni;
 mod pages;
 mod passwords;
 mod servo_engine;
@@ -139,6 +140,8 @@ struct Tab {
     /// kam byla stránka odrolovaná; po probuzení se tam vrátí
     scroll_y: f64,
     restore_scroll: bool,
+    /// přiblížení stránky (1.0 = 100 %)
+    zoom: f64,
 }
 
 impl Tab {
@@ -160,6 +163,7 @@ impl Tab {
             muted: false,
             scroll_y: 0.0,
             restore_scroll: false,
+            zoom: 1.0,
         }
     }
 
@@ -691,6 +695,7 @@ impl Browser {
         let Some(view) = self.make_view(id, &url, kind) else { return };
         if let Some(tab) = self.tab_mut(id) {
             tab.view = view;
+            tab.zoom = 1.0;
             tab.loading = true;
             tab.restore_scroll = tab.scroll_y > 0.0;
             tab.active_until = Instant::now() + Duration::from_secs(20);
@@ -859,6 +864,15 @@ impl Browser {
                 return self.command("duplicate");
             }
             "window" => return self.detach_tab(id),
+            "qr" => self.show_qr(id),
+            "copylink" => self.copy_link(id),
+            "translate" => {
+                if let Some(url) = self.tab(id).filter(|t| !is_internal(&t.url)).map(|t| t.url.clone()) {
+                    self.switch_tab(id);
+                    let url = format!("https://translate.google.com/translate?sl=auto&tl=cs&u={}", url_encode(&url));
+                    self.new_tab(&url, true);
+                }
+            }
             "close" => return self.user_close(id),
             "others" | "right" => {
                 let ids: Vec<u32> = self
@@ -1009,6 +1023,7 @@ impl Browser {
         }
         drop(old);
         self.tabs[idx].url = url.to_string();
+        self.tabs[idx].zoom = 1.0;
         self.tabs[idx].loading = true;
         self.tabs[idx].can_back = false;
         self.tabs[idx].can_forward = false;
@@ -1185,6 +1200,7 @@ impl Browser {
             "shieldsOn": shields_on,
             "blocked": if count_known { json!(blocked) } else { Value::Null },
             "bookmarked": bookmarked,
+            "zoom": (tab.zoom * 100.0).round(),
             "engine": tab.kind(),
             "systemEngine": pages::system_engine_name(),
             "platform": if cfg!(target_os = "macos") { "mac" } else if cfg!(windows) { "windows" } else { "linux" },
@@ -1308,8 +1324,10 @@ impl Browser {
     // ------------------------------------------------------------ akce
 
     fn navigate(&mut self, input: &str) {
-        let search = lock(&self.store).search_url();
-        let url = resolve_input(input, search);
+        let url = match omni::bang(input, url_encode) {
+            Some(url) => url,
+            None => resolve_input(input, lock(&self.store).search_url()),
+        };
         self.load_in_active(&url);
     }
 
@@ -1479,18 +1497,87 @@ impl Browser {
         }
     }
 
-    fn zoom(&self, factor: f32) {
-        if let Some(Tab { view: View::Servo(wv), .. }) = self.active_tab() {
-            let z = if factor == 0.0 { 1.0 } else { (wv.page_zoom() * factor).clamp(0.3, 5.0) };
-            wv.set_page_zoom(z);
-        } else if let Some(Tab { view: View::System(wv), .. }) = self.active_tab() {
-            let js = if factor == 0.0 {
-                "document.body.style.zoom=''".to_string()
-            } else {
-                format!("document.body.style.zoom=(parseFloat(document.body.style.zoom||1)*{factor})")
-            };
-            let _ = wv.evaluate_script(&js);
+    /// Přiblíží / oddálí aktivní stránku (`None` = zpět na 100 %) a zapamatuje si to pro její web.
+    fn zoom(&mut self, up: Option<bool>) {
+        let Some(tab) = self.active_tab() else { return };
+        let (id, host) = (tab.id, if is_internal(&tab.url) { String::new() } else { host_of(&tab.url) });
+        let z = up.map_or(1.0, |up| omni::zoom_step(tab.zoom, up));
+        self.set_zoom(id, z);
+        if !host.is_empty() {
+            {
+                let zooms = &mut lock(&self.store).settings.zoom;
+                if z == 1.0 {
+                    zooms.remove(&host);
+                } else {
+                    zooms.insert(host.clone(), z);
+                }
+            }
+            self.save_settings();
+            // ostatní karty stejného webu hned taky
+            let same: Vec<u32> = self.tabs.iter().filter(|t| t.id != id && host_of(&t.url) == host).map(|t| t.id).collect();
+            for id in same {
+                self.set_zoom(id, z);
+            }
         }
+        self.push_state();
+    }
+
+    fn set_zoom(&mut self, id: u32, z: f64) {
+        let Some(tab) = self.tab_mut(id) else { return };
+        match &tab.view {
+            View::System(wv) => {
+                let _ = wv.zoom(z);
+            }
+            View::Servo(wv) => wv.set_page_zoom(z as f32),
+            // použije se po probuzení
+            View::Asleep(_) => return,
+        }
+        tab.zoom = z;
+        self.needs_paint = true;
+    }
+
+    /// Karta přešla na jiný web → použít přiblížení zapamatované pro něj.
+    fn apply_site_zoom(&mut self, id: u32) {
+        let Some(tab) = self.tab(id) else { return };
+        let want = if is_internal(&tab.url) {
+            1.0
+        } else {
+            lock(&self.store).settings.zoom.get(&host_of(&tab.url)).copied().unwrap_or(1.0)
+        };
+        if (tab.zoom - want).abs() > 0.001 {
+            self.set_zoom(id, want);
+        }
+    }
+
+    /// Zkopíruje adresu stránky bez sledovacích parametrů (utm_…, fbclid, si…).
+    fn copy_link(&mut self, id: u32) {
+        let Some(url) = self.tab(id).filter(|t| !is_internal(&t.url)).map(|t| t.url.clone()) else { return };
+        let clean = omni::clean_url(&url);
+        let ok = {
+            let mut cb = self.clipboard.borrow_mut();
+            if cb.is_none() {
+                *cb = arboard::Clipboard::new().ok();
+            }
+            cb.as_mut().is_some_and(|c| c.set_text(clean.clone()).is_ok())
+        };
+        self.toast(match (ok, clean == url) {
+            (false, _) => "Odkaz se nepodařilo zkopírovat",
+            (true, true) => "Odkaz zkopírován",
+            (true, false) => "Odkaz zkopírován bez sledovacích parametrů",
+        });
+    }
+
+    /// Ukáže přes stránku QR kód s její adresou (namířit mobil → otevře se v něm).
+    fn show_qr(&mut self, id: u32) {
+        self.switch_tab(id);
+        let Some(url) = self.tab(id).filter(|t| !is_internal(&t.url)).map(|t| omni::clean_url(&t.url)) else { return };
+        let Some((size, path)) = omni::qr_path(&url) else {
+            self.toast("Adresa je na QR kód moc dlouhá");
+            return;
+        };
+        self.focus_content();
+        let arg = json!({ "size": size, "path": path, "url": url });
+        self.eval_in_tab(id, &format!("window.__ferroxQr && window.__ferroxQr({arg})"));
     }
 
     /// Společné příkazy (tlačítka i klávesové zkratky). Vrací `false` = ukončit aplikaci.
@@ -1568,9 +1655,10 @@ impl Browser {
             "settings" => self.open_page("nastaveni"),
             "passwords" => self.open_page("hesla"),
             "stats" => self.open_page("stity"),
-            "zoomin" => self.zoom(1.1),
-            "zoomout" => self.zoom(1.0 / 1.1),
-            "zoomreset" => self.zoom(0.0),
+            "zoomin" => self.zoom(Some(true)),
+            "zoomout" => self.zoom(Some(false)),
+            "zoomreset" => self.zoom(None),
+            "copylink" => self.copy_link(self.active),
             // čtečka – žije ve stránce (content.js), tady ji jen přepneme
             "reader" => {
                 self.focus_content();
@@ -1623,7 +1711,7 @@ impl Browser {
                 const PAGE_KEYS: &[&str] = &[
                     "newtab", "closetab", "back", "forward", "focusurl", "reload", "prevtab", "nexttab",
                     "home", "fullscreen", "devtools", "reopentab", "private", "tor", "window", "print", "reader",
-                    "bookmark", "history", "downloads",
+                    "bookmark", "history", "downloads", "zoomin", "zoomout", "zoomreset", "copylink",
                     "tab1", "tab2", "tab3", "tab4", "tab5", "tab6", "tab7", "tab8", "tab9",
                 ];
                 let k = msg["k"].as_str().unwrap_or("");
@@ -1880,6 +1968,8 @@ impl Browser {
                 store::now(),
             )
         };
+        let mut data = data;
+        data["b"] = omni::BANGS.iter().map(|b| json!([b.0, b.1])).collect();
         let _ = self.ui.evaluate_script(&format!("window.rb && rb.suggestData({data})"));
     }
 
@@ -2011,6 +2101,12 @@ impl Browser {
         match msg["cmd"].as_str().unwrap_or("") {
             "tor_window" => self.open_private_window(true),
             "private_window" => self.open_private_window(false),
+            "go" => {
+                if tab_id == self.active {
+                    self.navigate(&s("input"));
+                }
+                return;
+            }
             "unbookmark" => {
                 let url = s("url");
                 lock(&self.store).settings.bookmarks.retain(|b| b.url != url);
@@ -2258,6 +2354,7 @@ impl Browser {
                 if let Some(tab) = self.tab_mut(id) {
                     tab.url = url;
                 }
+                self.apply_site_zoom(id);
                 self.push_state();
             }
             SEvent::Title(id, title) => {
@@ -2663,7 +2760,7 @@ impl Browser {
         if let Pointer::WheelLine { dx, dy, x, y } = p {
             if mods.contains(servo::Modifiers::CONTROL) {
                 if dy != 0.0 {
-                    self.zoom(if dy > 0.0 { 1.1 } else { 1.0 / 1.1 });
+                    self.zoom(Some(dy > 0.0));
                 }
             } else {
                 self.smooth_wheel(dx, dy, x, y);
@@ -2673,7 +2770,7 @@ impl Browser {
         // Ctrl + kolečko = zoom
         if let Pointer::Wheel { dy, .. } = p {
             if mods.contains(servo::Modifiers::CONTROL) {
-                self.zoom(if dy > 0.0 { 1.1 } else { 1.0 / 1.1 });
+                self.zoom(Some(dy > 0.0));
                 return;
             }
         }
@@ -2907,6 +3004,20 @@ impl Browser {
                     }
                     "update" => return self.apply_update(),
                     "suggest_data" => self.send_suggestions(),
+                    // výsledek výpočtu z adresního řádku
+                    "copy_result" => {
+                        let text = msg["text"].as_str().unwrap_or("").chars().take(64).collect::<String>();
+                        let ok = {
+                            let mut cb = self.clipboard.borrow_mut();
+                            if cb.is_none() {
+                                *cb = arboard::Clipboard::new().ok();
+                            }
+                            cb.as_mut().is_some_and(|c| c.set_text(text.clone()).is_ok())
+                        };
+                        if ok {
+                            self.toast(&format!("Výsledek {text} je ve schránce"));
+                        }
+                    }
                     // vlastní záhlaví okna (systémový pruh okna je skrytý)
                     "win_drag" => {
                         #[cfg(target_os = "macos")]
@@ -2978,6 +3089,7 @@ impl Browser {
                     self.rotate_login_nonce(id);
                     self.push_login_nonce(id);
                     self.page_changed(id);
+                    self.apply_site_zoom(id);
                 } else {
                     self.push_login_nonce(id);
                     self.record_history(id);
@@ -3321,6 +3433,9 @@ fn shortcut(ev: &tao::event::KeyEvent, mods: ModifiersState) -> Option<&'static 
         }
         if shift && ev.physical_key == C::KeyN {
             return Some("private");
+        }
+        if shift && ev.physical_key == C::KeyC {
+            return Some("copylink");
         }
         if !shift && ev.physical_key == C::KeyN {
             return Some("window");

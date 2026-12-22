@@ -524,7 +524,11 @@
 
     $app.append(el('div', { class: 'card' }, el('h2', {}, 'Vyhledávání'),
       el('div', { class: 'opt' }, el('div', { class: 'main' }, 'Vyhledávač v adresním řádku'),
-        seg([['google', 'Google'], ['seznam', 'Seznam'], ['duckduckgo', 'DuckDuckGo'], ['bing', 'Bing']], DATA.search, (v) => api('set_search', { search: v })))));
+        seg([['google', 'Google'], ['seznam', 'Seznam'], ['duckduckgo', 'DuckDuckGo'], ['bing', 'Bing']], DATA.search, (v) => api('set_search', { search: v }))),
+      el('div', { class: 'opt', style: 'display:block' },
+        el('div', {}, 'Hledat rovnou na webu'),
+        el('div', { class: 'muted small', style: 'margin-bottom:10px' }, 'Napiš do adresního řádku zkratku a dotaz, třeba „!yt lopata“. Řádek umí i počítat: napiš třeba „200+21%“ a výsledek se ukáže vpravo. S rovnítkem na začátku („=12*3“) ho Enter zkopíruje.'),
+        el('div', {}, ...(DATA.bangs || []).map(([k, name]) => el('span', { class: 'pill', style: 'padding-right:12px' }, el('b', { style: 'font-weight:600' }, '!' + k), el('span', { class: 'muted' }, name)))))));
 
     const sites = el('div');
     let list = DATA.sites || [];
@@ -618,7 +622,7 @@
       ['Nové okno', C + '+N'], ['Nové anonymní okno', C + '+Shift+N'], ['Okno přes Tor', (mac ? '⌥' : 'Alt') + '+Shift+N'], ['Další / předchozí karta', C + '+Tab / ' + C + '+Shift+Tab'],
       ['Karta podle pořadí', C + '+1 … 9 (i ' + C + '+ě, š, č…)'], ['Najít na stránce', C + '+F'],
       ['Další / předchozí výsledek', 'Enter / Shift+Enter, F3'], ['Adresní řádek', C + '+L'],
-      ['Obnovit stránku', 'F5 / ' + C + '+R'], ['Záložka', C + '+D'], ['Historie', C + '+H'], ['Stažené', C + '+J'],
+      ['Obnovit stránku', 'F5 / ' + C + '+R'], ['Záložka', C + '+D'], ['Zkopírovat čistý odkaz', C + '+Shift+C'], ['Video v malém okně', (mac ? '⌥' : 'Alt') + '+P'], ['Historie', C + '+H'], ['Stažené', C + '+J'],
       ['Přiblížit / oddálit / 100 %', C + '+ + / − / 0'], ['Zpět / vpřed', 'Alt+← / Alt+→'],
       ['Čtečka článků', 'F9'], ['Tisk', C + '+P'], ['Celá obrazovka', 'F11'], ['Nástroje pro vývojáře', 'F12'],
     ];

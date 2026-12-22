@@ -1111,6 +1111,66 @@
     post(msg);
   };
 
+  // ---------- video v malém okně (Alt+P) ----------
+  // největší hrající video → plovoucí okno, které zůstane nad ostatními programy
+  const pip = () => {
+    if (!document.pictureInPictureEnabled) return false;
+    if (document.pictureInPictureElement) { document.exitPictureInPicture().catch(() => {}); return true; }
+    const videos = [...document.querySelectorAll('video')].filter((v) => v.readyState >= 1 && v.videoWidth);
+    const size = (v) => v.clientWidth * v.clientHeight * (v.paused ? 1 : 1000);
+    const best = videos.sort((a, b) => size(b) - size(a))[0];
+    if (!best) return false;
+    best.disablePictureInPicture = false;
+    best.requestPictureInPicture().catch(() => {});
+    return true;
+  };
+
+  // ---------- přiblížení Ctrl+kolečkem (pamatuje se pro každý web) ----------
+  if (window.top === window && !window.__ferroxQ) {
+    let at = 0;
+    addEventListener('wheel', (e) => {
+      // (gesto dvěma prsty na touchpadu chodí taky jako Ctrl+kolečko, ale po malých dílcích → nechat)
+      if (!e.ctrlKey || Math.abs(e.deltaY) < 50) return;
+      e.preventDefault();
+      const now = performance.now();
+      if (now - at < 90) return;
+      at = now;
+      post({ t: 'key', k: e.deltaY < 0 ? 'zoomin' : 'zoomout' });
+    }, { capture: true, passive: false });
+  }
+
+  // ---------- QR kód stránky ----------
+  // kreslí se přes stránku v uzavřeném shadow DOM; zavře ho klik nebo Esc
+  if (window.top === window) {
+    try {
+      Object.defineProperty(window, '__ferroxQr', { writable: false, configurable: false, enumerable: false, value: (q) => {
+        const old = document.querySelector('ferrox-qr');
+        if (old) { old.remove(); return; }
+        const size = Math.max(21, Math.min(200, q.size | 0));
+        if (!/^[Mhvz\d\s-]+$/.test(q.path)) return;
+        const host = document.createElement('ferrox-qr');
+        host.style.cssText = 'all:initial;position:fixed;inset:0;z-index:2147483647;';
+        const root = host.attachShadow({ mode: 'closed' });
+        root.innerHTML = `<style>
+          .bg{position:fixed;inset:0;background:rgba(0,0,0,.6);display:grid;place-items:center;}
+          .card{background:#161618;color:#f5f5f7;border-radius:20px;padding:22px;width:264px;text-align:center;
+            font:14px/1.5 "Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif;}
+          svg{display:block;width:264px;height:264px;background:#fff;border-radius:12px;}
+          b{display:block;font-weight:650;font-size:16px;margin:16px 0 2px;}
+          .u{color:#aeaeb5;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+        </style><div class="bg"><div class="card" role="dialog"><svg viewBox="0 0 ${size} ${size}" shape-rendering="crispEdges"><path fill="#000"/></svg>
+          <b>Otevřít v mobilu</b><div>Namiř na kód fotoaparát.</div><div class="u"></div></div></div>`;
+        root.querySelector('path').setAttribute('d', q.path);
+        root.querySelector('.u').textContent = String(q.url).replace(/^https?:\/\/(www\.)?/, '');
+        const close = () => { host.remove(); removeEventListener('keydown', onKey, true); };
+        const onKey = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); } };
+        root.querySelector('.bg').onclick = (e) => { if (e.target.className === 'bg') close(); };
+        addEventListener('keydown', onKey, true);
+        document.documentElement.appendChild(host);
+      } });
+    } catch (_) {}
+  }
+
   // ---------- klávesové zkratky ----------
   addEventListener('keydown', (e) => {
     const k = e.key.toLowerCase();
@@ -1130,6 +1190,10 @@
     else if (mod && !e.altKey && e.shiftKey && e.code === 'KeyN') combo = 'private';
     else if (!mod && e.altKey && e.shiftKey && e.code === 'KeyN') combo = 'tor';
     else if (mod && !e.altKey && !e.shiftKey && e.code === 'KeyN') combo = 'window';
+    else if (mod && !e.altKey && e.shiftKey && e.code === 'KeyC') combo = 'copylink';
+    else if (mod && !e.altKey && (k === '+' || k === '=')) combo = 'zoomin';
+    else if (mod && !e.altKey && k === '-') combo = 'zoomout';
+    else if (mod && !e.altKey && k === '0') combo = 'zoomreset';
     else if (mod && !e.altKey && tabn >= 1) combo = 'tab' + tabn;
     else if (mod && !e.altKey) {
       if (k === 't') combo = 'newtab';
@@ -1148,6 +1212,7 @@
       if (k === 'arrowleft') combo = 'back';
       else if (k === 'arrowright') combo = 'forward';
       else if (k === 'home') combo = 'home';
+      else if (e.code === 'KeyP' && !e.shiftKey && pip()) { e.preventDefault(); e.stopPropagation(); return; }
     } else if (!mod && !e.altKey) {
       if (k === 'f5') combo = 'reload';
       else if (k === 'f9') combo = 'reader';

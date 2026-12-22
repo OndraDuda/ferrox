@@ -166,7 +166,7 @@
   /* ================= anonymní okno / Tor ================= */
   body.private { --ground: #101012; }
   #incog, #torb {
-    display: none; align-items: center; gap: 6px; height: 28px; padding: 0 11px 0 9px; margin-right: 6px;
+    display: none; align-items: center; gap: 6px; height: 28px; padding: 0 11px 0 9px; margin: 0 6px 5px 0;
     border-radius: 999px; flex: none; font-size: 12px; font-weight: 600;
     color: var(--ink); background: var(--raised);
   }
@@ -225,20 +225,26 @@
   .field:not(.pretty) #pretty { display: none; }
 
   /* návrh z historie (našeptávání) – kliknutím se otevře */
-  #sugg {
+  #omni .sugg {
     display: none; align-items: center; gap: 7px; flex: none; max-width: 46%; height: 26px;
     padding: 0 10px 0 8px; border-radius: 999px; font-size: 12px; font-weight: 600; color: var(--accent-soft);
     background: rgba(var(--accent-rgb), .12);
     transition: background .15s;
   }
-  #sugg.on { display: flex; }
-  #sugg:hover { background: rgba(var(--accent-rgb), .2); }
-  #sugg svg { width: 13px; height: 13px; flex: none; stroke-width: 2; }
-  #sugg .t, #sugg .d { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  #sugg .t { min-width: 0; color: var(--ink); }
-  #sugg .d { color: var(--muted); font-weight: 500; flex: none; max-width: 60%; }
-  #sugg kbd { font: 600 10px var(--font); color: var(--faint); border: 1px solid var(--control); border-radius: 5px; padding: 1px 4px; flex: none; }
-  @media (max-width: 760px) { #sugg .t, #sugg kbd { display: none; } }
+  #omni .sugg.on { display: flex; }
+  #omni .sugg:hover { background: rgba(var(--accent-rgb), .2); }
+  #omni .sugg svg { width: 13px; height: 13px; flex: none; stroke-width: 2; }
+  #omni .sugg .t, #omni .sugg .d { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #omni .sugg .t { min-width: 0; color: var(--ink); }
+  #omni .sugg .d { color: var(--muted); font-weight: 500; flex: none; max-width: 60%; }
+  #omni .sugg kbd { font: 600 10px var(--font); color: var(--faint); border: 1px solid var(--control); border-radius: 5px; padding: 1px 4px; flex: none; }
+  @media (max-width: 760px) { #omni .sugg .t, #omni .sugg kbd { display: none; } }
+  #zoom {
+    height: 24px; padding: 0 9px; border-radius: 999px; font-size: 12px; font-weight: 600; flex: none; display: none;
+    background: var(--raised); color: var(--muted); font-variant-numeric: tabular-nums;
+  }
+  #zoom:hover { color: var(--ink); }
+  #lock { cursor: pointer; }
 
   #star { width: 30px; height: 30px; border-radius: 999px; color: var(--faint); }
   #reader { width: 30px; height: 30px; border-radius: 999px; color: var(--faint); }
@@ -398,12 +404,14 @@
     </button>
 
     <div id="omni">
-      <svg id="lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2.5"/><path d="M8 11V7.5a4 4 0 0 1 8 0V11"/></svg>
+      <svg id="lock" viewBox="0 0 24 24"><title id="lockTip"></title><rect x="5" y="11" width="14" height="10" rx="2.5"/><path d="M8 11V7.5a4 4 0 0 1 8 0V11"/></svg>
       <div class="field" id="field">
         <input id="url" spellcheck="false" autocomplete="off" placeholder="Hledej nebo zadej adresu">
         <div id="pretty"></div>
       </div>
-      <button id="sugg" tabindex="-1"></button>
+      <button id="sugg2" class="sugg" tabindex="-1"></button>
+      <button id="sugg" class="sugg" tabindex="-1"></button>
+      <button id="zoom" title="Zpět na 100 % (Ctrl+0)"></button>
       <button class="ib" id="reader" title="Čtečka – jen text článku (F9)">
         <svg viewBox="0 0 24 24"><path d="M4 5.5h16M4 10h16M4 14.5h11M4 19h8"/></svg>
       </button>
@@ -510,6 +518,9 @@
       [t.muted ? 'Zapnout zvuk' : 'Ztlumit', 'mute', t.canMute],
       ['Uspat', 'sleep', !t.active && !t.asleep],
       ['Do nového okna', 'window', state.tabs.length > 1],
+      ['Kopírovat odkaz', 'copylink', !!t.host],
+      ['QR do mobilu', 'qr', !!t.host],
+      ['Přeložit', 'translate', !!t.host],
       ['Zavřít ostatní', 'others', plain.length > 0],
       ['Zavřít vpravo', 'right', right.length > 0],
       ['Zavřít', 'close', !t.pinned],
@@ -709,7 +720,8 @@
       $('forward').disabled = !s.canForward;
       $('progress').classList.toggle('on', loading);
 
-      if (document.activeElement !== urlEl) {
+      // (activeElement zůstane i potom, co se klikne do stránky – rozhoduje, jestli má lišta fokus)
+      if (document.activeElement !== urlEl || !document.hasFocus()) {
         urlEl.value = s.url;
         renderPretty(s.url);
       }
@@ -717,6 +729,12 @@
       lock.classList.toggle('secure', s.secure);
       lock.classList.toggle('insecure', !!s.url && !s.secure && !s.internal);
       lock.style.display = s.url ? '' : 'none';
+      $('lockTip').textContent = s.internal ? 'Stránka Ferroxu'
+        : (s.secure ? 'Zabezpečené spojení (https)' : 'Nezabezpečené spojení') + '\nKlikni pro zkopírování odkazu (Ctrl+Shift+C)';
+
+      const zoom = $('zoom');
+      zoom.style.display = s.zoom && s.zoom !== 100 ? 'block' : 'none';
+      zoom.textContent = s.zoom + ' %';
 
       const star = $('star');
       if (star.classList.contains('on') !== s.bookmarked && s.bookmarked) {
@@ -797,9 +815,80 @@
   let sugg = null;     // { s: weby, p: stránky, q: dřívější hledání } – pošle Rust při kliknutí do řádku
   let compl = null;    // aktuální návrh { m, text } – text = co je v řádku i s doplněním
   const ICON_SITE = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>';
+  const ICON_CALC = '<svg viewBox="0 0 24 24"><rect x="5" y="3.5" width="14" height="17" rx="2.5"/><path d="M8.5 7.5h7M8.5 12h.01M12 12h.01M15.5 12h.01M8.5 16h.01M12 16h.01M15.5 16h.01"/></svg>';
+  const ICON_TAB = '<svg viewBox="0 0 24 24"><path d="M3.5 18.5v-11a2 2 0 0 1 2-2h4.5l2 3h6.5a2 2 0 0 1 2 2v8z"/></svg>';
   const ICON_SEARCH = '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>';
   const norm = (v) => v.toLowerCase().replace(/^[a-z][a-z0-9+.-]*:\/\//, '').replace(/^www\./, '');
+  // ---------- výpočet přímo v řádku: „(12+8)*3“ → 60
+  const calc = (text) => {
+    let src = text.trim();
+    const forced = src.startsWith('=');
+    if (forced) src = src.slice(1);
+    // datum (2026-12-22, 24.12.) a obyčejné číslo nejsou výpočet
+    if (!/^[\d\s.,+\-*/^()%×÷−:]+$/.test(src) || !/\d/.test(src) || (!forced && /^\s*\d{1,4}([-/.])\s*\d{1,2}\1\s*\d{0,4}\s*$/.test(src))) return null;
+    if (!/[+\-*/^×÷−:%]/.test(src.trim().replace(/^[-−]/, ''))) return null;
+    const s = src.replace(/\s+/g, '').replace(/,/g, '.').replace(/[×]/g, '*').replace(/[÷:]/g, '/').replace(/−/g, '-');
+    let i = 0;
+    const fail = () => { throw 0; };
+    const num = () => {
+      const m = /^\d+(\.\d+)?|^\.\d+/.exec(s.slice(i));
+      if (!m) fail();
+      i += m[0].length;
+      return parseFloat(m[0]);
+    };
+    const atom = () => {
+      if (s[i] === '-') { i++; return -pow(); }
+      if (s[i] === '+') { i++; return pow(); }
+      let v;
+      if (s[i] === '(') { i++; v = sum(); if (s[i++] !== ')') fail(); } else v = num();
+      while (s[i] === '%') { i++; v /= 100; }
+      return v;
+    };
+    const pow = () => { const a = atom(); if (s[i] === '^') { i++; return a ** pow(); } return a; };
+    const product = () => {
+      let a = pow();
+      while (s[i] === '*' || s[i] === '/') { const op = s[i++]; const b = pow(); a = op === '*' ? a * b : a / b; }
+      return a;
+    };
+    const sum = () => {
+      let a = product();
+      while (s[i] === '+' || s[i] === '-') {
+        const op = s[i++], from = i;
+        let b = product();
+        // „200+21%“ = přičíst 21 % z 200 (jako na kalkulačce)
+        if (/^[\d.]+%$/.test(s.slice(from, i))) b *= a;
+        a = op === '+' ? a + b : a - b;
+      }
+      return a;
+    };
+    try {
+      const v = sum();
+      if (i !== s.length || !Number.isFinite(v)) return null;
+      return String(parseFloat(v.toPrecision(12))).replace('.', ',');
+    } catch (_) { return null; }
+  };
+  // ---------- zkratka hledání: „!yt lopata“
+  const bangOf = (typed) => {
+    const m = /^\s*!(\S+)(\s+(.*))?$/.exec(typed) || /^\s*(.*\S)\s+!(\S+)\s*$/.exec(typed);
+    if (!m || !sugg || !sugg.b) return null;
+    const head = /^\s*!/.test(typed);
+    const key = (head ? m[1] : m[2]).toLowerCase();
+    const found = sugg.b.find(([k]) => k === key);
+    return found && { name: found[1], q: ((head ? m[3] : m[1]) || '').trim() };
+  };
+  // ---------- otevřená karta, která odpovídá psanému textu
+  const openTab = (typed) => {
+    const t = norm(typed.trim());
+    if (t.length < 2 || !state) return null;
+    const list = state.tabs.filter((x) => !x.active && x.host);
+    return list.find((x) => x.host.replace(/^www\./, '').startsWith(t))
+      || (t.length >= 3 ? list.find((x) => (x.title || '').toLowerCase().includes(t)) : null) || null;
+  };
   const bestMatch = (typed) => {
+    const result = calc(typed);
+    if (result !== null) return { kind: 'calc', d: '= ' + result, result, enter: typed.trim().startsWith('='), inline: false };
+    const bang = bangOf(typed);
+    if (bang) return { kind: 'bang', d: bang.name, q: bang.q, inline: false };
     if (!sugg || !typed.trim()) return null;
     const plain = typed === typed.trim() && !/^[a-z][a-z0-9+.-]*:\/\//i.test(typed) && !/^www\./i.test(typed);
     if (!/\s/.test(typed)) {   // s mezerou už to je hledání, ne adresa
@@ -821,25 +910,50 @@
   const showSugg = (m) => {
     const b = $('sugg');
     if (!m) { b.classList.remove('on'); return; }
-    b.innerHTML = m.kind === 'search' ? ICON_SEARCH : ICON_SITE;
+    b.innerHTML = m.kind === 'calc' ? ICON_CALC : m.kind === 'search' || m.kind === 'bang' ? ICON_SEARCH : ICON_SITE;
     const t = document.createElement('span'); t.className = 't';
     const d = document.createElement('span'); d.className = 'd';
     if (m.kind === 'search') { t.textContent = m.q; d.textContent = 'hledat'; }
+    else if (m.kind === 'calc') { d.textContent = m.d; }
+    else if (m.kind === 'bang') { t.textContent = m.q; d.textContent = m.q ? 'hledat · ' + m.d : 'otevřít ' + m.d; }
     else { t.textContent = m.title || ''; d.textContent = m.d; }
     if (t.textContent) b.append(t);
     b.append(d);
-    const k = document.createElement('kbd'); k.textContent = 'Enter'; b.append(k);
-    b.title = m.kind === 'search' ? 'Znovu vyhledat: ' + m.q : 'Otevřít ' + (m.u || m.d);
+    const k = document.createElement('kbd'); k.textContent = m.kind === 'calc' && !m.enter ? 'kopírovat' : 'Enter'; b.append(k);
+    b.title = m.kind === 'calc' ? 'Zkopírovat výsledek' : m.kind === 'bang' ? 'Hledat přímo na ' + m.d : m.kind === 'search' ? 'Znovu vyhledat: ' + m.q : 'Otevřít ' + (m.u || m.d);
     b.classList.add('on');
   };
-  const clearSugg = () => { compl = null; showSugg(null); };
+  let tabHit = null;
+  const showTabHit = (t) => {
+    tabHit = t;
+    const b = $('sugg2');
+    if (!t) { b.classList.remove('on'); return; }
+    b.innerHTML = ICON_TAB;
+    const n = document.createElement('span'); n.className = 't'; n.textContent = t.title || t.host;
+    const d = document.createElement('span'); d.className = 'd'; d.textContent = 'přepnout';
+    const k = document.createElement('kbd'); k.textContent = 'Shift+Enter';
+    b.append(n, d, k);
+    b.title = 'Karta už je otevřená: ' + (t.title || t.host);
+    b.classList.add('on');
+  };
+  const goTab = () => { const t = tabHit; clearSugg(); urlEl.blur(); if (t) send('switch', { id: t.id }); };
+  const clearSugg = () => { compl = null; showSugg(null); showTabHit(null); };
   const openMatch = (m) => {
+    if (m.kind === 'calc') {
+      send('copy_result', { text: m.result });
+      clearSugg();
+      urlEl.value = m.result;
+      urlEl.select();
+      return;
+    }
+    if (m.kind === 'bang') { send('navigate', { input: urlEl.value.trim() }); clearSugg(); urlEl.blur(); return; }
     send('navigate', { input: m.kind === 'search' ? m.q : m.u });
     clearSugg();
     urlEl.blur();
   };
   urlEl.addEventListener('focus', () => send('suggest_data'));
   urlEl.addEventListener('input', (e) => {
+    $('toast').classList.remove('on');   // ať nezakrývá návrhy
     const typed = urlEl.value;
     const deleting = (e.inputType || '').startsWith('delete');
     const m = bestMatch(typed);
@@ -853,10 +967,12 @@
     }
     if (m) compl = { m, text: urlEl.value };
     showSugg(m);
+    showTabHit(m && (m.kind === 'calc' || m.kind === 'bang') ? null : openTab(typed));
   });
   urlEl.addEventListener('blur', clearSugg);
   // mousedown (ne click) – jinak by řádek ztratil fokus a návrh zmizel dřív, než se klik zpracuje
   $('sugg').addEventListener('mousedown', (e) => { e.preventDefault(); if (compl) openMatch(compl.m); });
+  $('sugg2').addEventListener('mousedown', (e) => { e.preventDefault(); goTab(); });
   rb.suggestData = (data) => { sugg = data; };
 
   urlEl.addEventListener('keydown', (e) => {
@@ -864,8 +980,10 @@
       && urlEl.selectionStart < urlEl.value.length;
     if (e.key === 'Enter') {
       const v = urlEl.value.trim();
+      if (e.shiftKey && tabHit) { goTab(); return; }
+      if (compl && compl.text === urlEl.value && compl.m.kind === 'calc' && compl.m.enter) { openMatch(compl.m); return; }
       // doplněný návrh (nebo přesně napsaná adresa z historie) → rovnou jeho adresa
-      if (compl && compl.text === urlEl.value && compl.m.kind !== 'search' && (inlineOn || norm(v) === compl.m.d)) {
+      if (compl && compl.text === urlEl.value && (compl.m.kind === 'site' || compl.m.kind === 'page') && (inlineOn || norm(v) === compl.m.d)) {
         openMatch(compl.m);
         return;
       }
@@ -894,6 +1012,8 @@
   // prostřední tlačítko na Obnovit = zdvojit kartu (jako v Chrome)
   $('reload').onauxclick = (e) => { if (e.button === 1) send('key', { k: 'duplicate' }); };
   $('reload').title = 'Obnovit (F5)\nProstředním tlačítkem: zdvojit kartu';
+  $('zoom').onclick = () => send('zoomreset');
+  $('lock').onclick = () => { if (state && !state.internal) send('key', { k: 'copylink' }); };
   $('reader').onclick = () => send('key', { k: 'reader' });
   $('home').onclick = () => send('home');
   $('star').onclick = () => send('bookmark');
@@ -935,6 +1055,10 @@
     else if (mod && !e.altKey && e.shiftKey && e.code === 'KeyN') c = 'private';
     else if (!mod && e.altKey && e.shiftKey && e.code === 'KeyN') c = 'tor';
     else if (mod && !e.altKey && !e.shiftKey && e.code === 'KeyN') c = 'window';
+    else if (mod && !e.altKey && e.shiftKey && e.code === 'KeyC') c = 'copylink';
+    else if (mod && !e.altKey && (k === '+' || k === '=')) c = 'zoomin';
+    else if (mod && !e.altKey && k === '-') c = 'zoomout';
+    else if (mod && !e.altKey && k === '0') c = 'zoomreset';
     else if (mod && !e.altKey && TABN >= 1) c = 'tab' + TABN;
     else if (mod && !e.altKey) {
       if (k === 't') c = 'newtab';
