@@ -3,6 +3,12 @@
 Nejnovější verze je nahoře. Text pod nadpisem verze se ukáže v Nastavení → Aktualizace
 a jako popis vydání na GitHubu (OndraDuda/ferrox-releases).
 
+## 0.9.0
+- Lišta záložek pod adresním řádkem (Ctrl+Shift+B): složky se rozbalí přímo v liště, prostřední tlačítko otevře záložku na pozadí
+- Nová stránka Záložky: hledání, přejmenování, složky a pořadí
+- Záložky z Chromu, Edge, Brave, Opery a Vivaldi převezmeš jedním kliknutím i se složkami; z ostatních prohlížečů přes soubor HTML. Do souboru HTML jdou i uložit jako záloha
+- Oprava (Linux): zkratky s Ctrl+Shift (Ctrl+Shift+T, Ctrl+Shift+N…) fungují i ze stránky v Servu
+
 ## 0.8.0
 - Hledání rovnou na webu: napiš „!yt lopata“ a otevře se YouTube, „!w Ostrava“ Wikipedie. Funguje i na nové kartě, celý seznam je v Nastavení → Vyhledávání
 - Adresní řádek počítá: „200+21%“, „(12+8)*3“ – výsledek se ukáže vpravo a jedním klikem je ve schránce
