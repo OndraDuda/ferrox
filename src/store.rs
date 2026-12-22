@@ -27,10 +27,13 @@ pub enum EngineKind {
     System,
 }
 
-#[derive(Serialize, Deserialize, Clone, Default)]
+#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
 pub struct Bookmark {
     pub title: String,
     pub url: String,
+    /// složka („Škola / Maturita“); prázdná = lišta záložek a nová karta
+    #[serde(default)]
+    pub folder: String,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -117,6 +120,9 @@ pub struct Settings {
     /// Připnuté karty (v pořadí zleva). Otevřou se při každém spuštění.
     #[serde(default)]
     pub pinned: Vec<Bookmark>,
+    /// Lišta záložek pod adresním řádkem.
+    #[serde(default)]
+    pub bookmarks_bar: bool,
     /// Přiblížení stránek podle webu (host → násobek; 100 % se neukládá).
     #[serde(default)]
     pub zoom: HashMap<String, f64>,
@@ -157,6 +163,7 @@ impl Default for Settings {
             last_active: 0,
             last_titles: Vec::new(),
             pinned: Vec::new(),
+            bookmarks_bar: false,
             zoom: HashMap::new(),
             sleep_minutes: default_sleep(),
         }

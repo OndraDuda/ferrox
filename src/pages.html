@@ -139,6 +139,7 @@
       <div class="sub" id="subtitle"></div>
     </div>
     <nav class="tabs">
+      <a href="zalozky" data-p="zalozky">Záložky</a>
       <a href="historie" data-p="historie">Historie</a>
       <a href="stazene" data-p="stazene">Stažené</a>
       <a href="hesla" data-p="hesla">Hesla</a>
@@ -196,6 +197,7 @@
     return e;
   };
   const ICON = {
+    up: '<svg class="i" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg>',
     x: '<svg class="i" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>',
     trash: '<svg class="i" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>',
     folder: '<svg class="i" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
@@ -225,6 +227,93 @@
   const hhmm = (d) => d.toLocaleTimeString('cs-CZ', { hour: '2-digit', minute: '2-digit' });
 
   document.querySelectorAll('nav.tabs a').forEach((a) => a.classList.toggle('on', a.dataset.p === PAGE));
+
+  // ============================================================ ZÁLOŽKY
+  function zalozky() {
+    document.getElementById('title').textContent = 'Záložky';
+    let items = DATA.bookmarks || [];
+    const count = () => { document.getElementById('subtitle').textContent = items.length ? `Uložených stránek: ${items.length.toLocaleString('cs-CZ')}` : 'Zatím žádné'; };
+    const q = el('input', { class: 'search', placeholder: 'Hledat v záložkách…' });
+    const list = el('div');
+    const folderList = el('datalist', { id: 'folders' });
+    $app.append(el('div', { class: 'card' }, q, list, folderList));
+
+    let editing = null;
+    const row = (b) => {
+      if (editing === b.url) {
+        const name = el('input', { class: 'search', value: b.title, 'aria-label': 'Název' });
+        const folder = el('input', { class: 'search', value: b.folder || '', placeholder: 'Složka (prázdné = lišta)', list: 'folders', 'aria-label': 'Složka' });
+        const save = () => {
+          b.title = name.value.trim() || b.title;
+          b.folder = folder.value.trim();
+          api('edit_bookmark', { url: b.url, title: b.title, folder: b.folder });
+          editing = null; draw();
+        };
+        for (const f of [name, folder]) f.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(); if (e.key === 'Escape') { editing = null; draw(); } });
+        setTimeout(() => name.focus(), 0);
+        return el('div', { class: 'row', style: 'gap:8px' }, name, folder,
+          el('button', { class: 'btn primary', onclick: save }, 'Uložit'),
+          el('button', { class: 'btn', onclick: () => { editing = null; draw(); } }, 'Zrušit'));
+      }
+      const r = el('div', { class: 'row' }, fav(b.url, b.title),
+        el('a', { class: 'main', href: b.url, title: b.url },
+          el('div', { class: 't' }, b.title), el('div', { class: 'u' }, b.url)),
+        el('div', { class: 'acts' },
+          el('button', { class: 'icon-btn', title: 'Posunout výš', html: ICON.up, onclick: () => {
+            const own = items.filter((x) => (x.folder || '') === (b.folder || ''));
+            const prev = own[own.indexOf(b) - 1];
+            if (!prev) return;
+            items = items.filter((x) => x !== b);
+            items.splice(items.indexOf(prev), 0, b);
+            api('move_bookmark', { url: b.url, before: prev.url });
+            draw();
+          } }),
+          el('button', { class: 'btn', onclick: () => { editing = b.url; draw(); } }, 'Upravit'),
+          el('button', { class: 'icon-btn', title: 'Smazat záložku', html: ICON.trash, onclick: () => {
+            api('unbookmark', { url: b.url }); items = items.filter((x) => x !== b); draw();
+          } })));
+      return r;
+    };
+    function draw() {
+      count();
+      const term = q.value.trim().toLowerCase();
+      const hit = (b) => !term || b.title.toLowerCase().includes(term) || b.url.toLowerCase().includes(term) || (b.folder || '').toLowerCase().includes(term);
+      const folders = [...new Set(items.map((b) => b.folder || ''))].sort((a, b) => (a !== '') - (b !== ''));
+      folderList.replaceChildren(...folders.filter(Boolean).map((f) => el('option', { value: f })));
+      list.innerHTML = '';
+      let shown = 0;
+      for (const f of folders) {
+        const own = items.filter((b) => (b.folder || '') === f && hit(b));
+        if (!own.length) continue;
+        shown += own.length;
+        list.append(el('div', { class: 'day' }, f || 'Lišta záložek'), ...own.map(row));
+      }
+      if (!shown) list.append(el('div', { class: 'empty', style: 'margin-top:16px' }, term ? 'Nic nenalezeno.' : 'Zatím žádné záložky. Přidáš je hvězdičkou v adresním řádku, nebo je převezmi z jiného prohlížeče níže.'));
+      fixSvg(list);
+    }
+    q.addEventListener('input', draw);
+    draw();
+
+    const barSw = el('button', { class: 'switch' + (DATA.bar ? ' on' : ''), 'aria-label': 'Lišta záložek' });
+    barSw.onclick = () => { barSw.classList.toggle('on'); api('set_bookmarks_bar', { on: barSw.classList.contains('on') }); };
+    $app.append(el('div', { class: 'card' }, el('h2', {}, 'Lišta záložek'),
+      el('div', { class: 'opt' },
+        el('div', { class: 'main' }, el('div', {}, 'Ukazovat pod adresním řádkem'),
+          el('div', { class: 'muted small' }, 'Zapíná a vypíná se i zkratkou Ctrl+Shift+B. Prostřední tlačítko myši otevře záložku v nové kartě na pozadí.')),
+        barSw)));
+
+    const src = DATA.sources || [];
+    $app.append(el('div', { class: 'card' }, el('h2', {}, 'Přenos'),
+      el('div', { class: 'opt' },
+        el('div', { class: 'main' }, el('div', {}, 'Převzít z jiného prohlížeče'),
+          el('div', { class: 'muted small' }, src.length ? 'Složky zůstanou a co už ve Ferroxu máš, se nezdvojí.' : 'Chrome, Edge, Brave, Operu ani Vivaldi se záložkami tu nevidím. Z Firefoxu a ostatních ulož záložky do souboru HTML a načti ho níže.')),
+        el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end' }, ...src.map((n) => el('button', { class: 'btn', onclick: () => api('import_bookmarks', { source: n }) }, n)))),
+      el('div', { class: 'opt' },
+        el('div', { class: 'main' }, el('div', {}, 'Soubor HTML'),
+          el('div', { class: 'muted small' }, 'Rozumí mu všechny prohlížeče, hodí se i jako záloha.')),
+        el('button', { class: 'btn', onclick: () => api('import_bookmarks_file') }, 'Načíst'),
+        el('button', { class: 'btn', onclick: () => api('export_bookmarks') }, 'Uložit'))));
+  }
 
   // ============================================================ HISTORIE
   function historie() {
@@ -622,7 +711,7 @@
       ['Nové okno', C + '+N'], ['Nové anonymní okno', C + '+Shift+N'], ['Okno přes Tor', (mac ? '⌥' : 'Alt') + '+Shift+N'], ['Další / předchozí karta', C + '+Tab / ' + C + '+Shift+Tab'],
       ['Karta podle pořadí', C + '+1 … 9 (i ' + C + '+ě, š, č…)'], ['Najít na stránce', C + '+F'],
       ['Další / předchozí výsledek', 'Enter / Shift+Enter, F3'], ['Adresní řádek', C + '+L'],
-      ['Obnovit stránku', 'F5 / ' + C + '+R'], ['Záložka', C + '+D'], ['Zkopírovat čistý odkaz', C + '+Shift+C'], ['Video v malém okně', (mac ? '⌥' : 'Alt') + '+P'], ['Historie', C + '+H'], ['Stažené', C + '+J'],
+      ['Obnovit stránku', 'F5 / ' + C + '+R'], ['Záložka', C + '+D'], ['Lišta záložek', C + '+Shift+B'], ['Zkopírovat čistý odkaz', C + '+Shift+C'], ['Video v malém okně', (mac ? '⌥' : 'Alt') + '+P'], ['Historie', C + '+H'], ['Stažené', C + '+J'],
       ['Přiblížit / oddálit / 100 %', C + '+ + / − / 0'], ['Zpět / vpřed', 'Alt+← / Alt+→'],
       ['Čtečka článků', 'F9'], ['Tisk', C + '+P'], ['Celá obrazovka', 'F11'], ['Nástroje pro vývojáře', 'F12'],
     ];
@@ -653,7 +742,7 @@
     $app.querySelector('code').textContent = DATA.dataDir || '';
   }
 
-  ({ historie, stazene, hesla, stity, nastaveni }[PAGE] || historie)();
+  ({ zalozky, historie, stazene, hesla, stity, nastaveni }[PAGE] || historie)();
   fixSvg();
   new MutationObserver(() => fixSvg()).observe($app, { childList: true, subtree: true });
 </script>

@@ -1191,6 +1191,7 @@
     else if (!mod && e.altKey && e.shiftKey && e.code === 'KeyN') combo = 'tor';
     else if (mod && !e.altKey && !e.shiftKey && e.code === 'KeyN') combo = 'window';
     else if (mod && !e.altKey && e.shiftKey && e.code === 'KeyC') combo = 'copylink';
+    else if (mod && !e.altKey && e.shiftKey && e.code === 'KeyB') combo = 'bookmarksbar';
     else if (mod && !e.altKey && (k === '+' || k === '=')) combo = 'zoomin';
     else if (mod && !e.altKey && k === '-') combo = 'zoomout';
     else if (mod && !e.altKey && k === '0') combo = 'zoomreset';

@@ -11,6 +11,7 @@
 //! * **Štíty** = adblock postavený na `adblock` crate (stejný engine jako Brave)
 //! * historie, záložky, stahování, statistiky – interní stránky `ferrox://…` (`pages.rs`)
 
+mod bookmarks;
 #[cfg(not(windows))]
 mod cb_block;
 mod crypto;
@@ -65,6 +66,8 @@ const MENU_JS: &str = include_str!("menu.js");
 
 /// Výška horní lišty (karty + adresní řádek) v logických pixelech.
 const UI_HEIGHT: f64 = 90.0;
+/// Výška lišty záložek (když je zapnutá), přidá se pod adresní řádek.
+const BOOKMARKS_HEIGHT: f64 = 36.0;
 
 // ---------------------------------------------------------------- události
 
@@ -250,6 +253,8 @@ struct Browser {
     bg_after: Option<(u32, u32)>,
     /// další okno (karta vytažená z lišty, Ctrl+N): neukládá otevřené karty, ty patří hlavnímu
     secondary: bool,
+    /// lišta záložek je zapnutá (Ctrl+Shift+B)
+    bookmarks_bar: bool,
     /// kdy se naposledy hledaly karty k uspání
     sleep_check: Instant,
     /// plynulé posouvání kolečkem v Servu: zbývající posun (px), kde a kdy byl poslední krok
@@ -276,6 +281,10 @@ struct Browser {
     /// Linux: GTK kontejner, do kterého se skládají webview
     #[cfg(target_os = "linux")]
     fixed: gtk::Fixed,
+    /// Linux: skutečně držené Ctrl/Shift/Alt při poslední klávese. (tao hlásí jen naposledy
+    /// stisknutou z nich, takže zkratky jako Ctrl+Shift+T by ve stránce v Servu nefungovaly.)
+    #[cfg(target_os = "linux")]
+    key_mods: Rc<std::cell::Cell<ModifiersState>>,
     /// macOS: menu (bez něj nefunguje Cmd+C / Cmd+V)
     #[cfg(target_os = "macos")]
     _menu: muda::Menu,
@@ -283,7 +292,12 @@ struct Browser {
 
 impl Browser {
     fn top(&self) -> f64 {
-        if self.fullscreen { 0.0 } else { UI_HEIGHT + self.frame_inset() }
+        if self.fullscreen { 0.0 } else { self.ui_height() + self.frame_inset() }
+    }
+
+    /// Výška lišty prohlížeče podle toho, jestli je zapnutá lišta záložek.
+    fn ui_height(&self) -> f64 {
+        UI_HEIGHT + if self.bookmarks_bar { BOOKMARKS_HEIGHT } else { 0.0 }
     }
 
     /// Okno je bez systémového rámu. Na Linuxu necháme kolem obsahu 5px okraj, za který jde okno
@@ -311,7 +325,7 @@ impl Browser {
         let i = self.frame_inset();
         Rect {
             position: LogicalPosition::new(i, i).into(),
-            size: WryLogicalSize::new((w - 2.0 * i).max(1.0), UI_HEIGHT).into(),
+            size: WryLogicalSize::new((w - 2.0 * i).max(1.0), self.ui_height()).into(),
         }
     }
 
@@ -808,7 +822,7 @@ impl Browser {
                 tab.pinned = Some(url.clone());
                 let mut d = lock(&self.store);
                 d.settings.pinned.retain(|p| p.url != url);
-                d.settings.pinned.push(store::Bookmark { title: tab.title.clone(), url });
+                d.settings.pinned.push(store::Bookmark { title: tab.title.clone(), url, folder: String::new() });
                 drop(d);
                 self.tabs.insert(count, tab);
             }
@@ -1258,6 +1272,12 @@ impl Browser {
         };
         self.total_blocked.fetch_max(total, Ordering::Relaxed);
         *self.shields.disabled_hosts.borrow_mut() = disabled.into_iter().collect();
+        let bar = lock(&self.store).settings.bookmarks_bar;
+        if self.bookmarks_bar != bar {
+            self.bookmarks_bar = bar;
+            self.layout();
+        }
+        self.push_bookmarks();
         self.push_state();
     }
 
@@ -1372,11 +1392,48 @@ impl Browser {
             if let Some(pos) = b.iter().position(|b| b.url == url) {
                 b.remove(pos);
             } else {
-                b.push(store::Bookmark { title, url });
+                b.push(store::Bookmark { title, url, folder: String::new() });
             }
         }
         self.save_settings();
         self.push_state();
+        self.push_bookmarks();
+    }
+
+    /// Pošle záložky liště záložek (jen když je zapnutá).
+    fn push_bookmarks(&self) {
+        let data = if self.bookmarks_bar { json!(lock(&self.store).settings.bookmarks) } else { Value::Null };
+        let _ = self.ui.evaluate_script(&format!("window.rb && rb.bookmarks({data})"));
+    }
+
+    fn show_bookmarks_bar(&mut self, on: bool) {
+        if self.bookmarks_bar != on {
+            self.bookmarks_bar = on;
+            lock(&self.store).settings.bookmarks_bar = on;
+            self.save_settings();
+            self.layout();
+        }
+        self.push_bookmarks();
+    }
+
+    /// Převezme záložky z jiného prohlížeče nebo souboru a ukáže výsledek.
+    fn import_bookmarks(&mut self, list: Option<Vec<store::Bookmark>>) {
+        let Some(list) = list else {
+            self.toast("Záložky se nepodařilo načíst");
+            return;
+        };
+        let total = list.len();
+        let added = bookmarks::merge(&mut lock(&self.store).settings.bookmarks, list);
+        self.save_settings();
+        self.toast(&match (total, added) {
+            (0, _) => "V souboru nejsou žádné záložky".to_string(),
+            (_, 0) => "Všechny tyhle záložky už tu máš".to_string(),
+            _ => format!("Přidáno záložek: {added}"),
+        });
+        if added > 0 {
+            self.show_bookmarks_bar(true);
+        }
+        self.reload_active();
     }
 
     fn reload_active(&self) {
@@ -1654,6 +1711,8 @@ impl Browser {
             "downloads" => self.open_page("stazene"),
             "settings" => self.open_page("nastaveni"),
             "passwords" => self.open_page("hesla"),
+            "bookmarks" => self.open_page("zalozky"),
+            "bookmarksbar" => self.show_bookmarks_bar(!self.bookmarks_bar),
             "stats" => self.open_page("stity"),
             "zoomin" => self.zoom(Some(true)),
             "zoomout" => self.zoom(Some(false)),
@@ -1711,7 +1770,7 @@ impl Browser {
                 const PAGE_KEYS: &[&str] = &[
                     "newtab", "closetab", "back", "forward", "focusurl", "reload", "prevtab", "nexttab",
                     "home", "fullscreen", "devtools", "reopentab", "private", "tor", "window", "print", "reader",
-                    "bookmark", "history", "downloads", "zoomin", "zoomout", "zoomreset", "copylink",
+                    "bookmark", "history", "downloads", "zoomin", "zoomout", "zoomreset", "copylink", "bookmarksbar",
                     "tab1", "tab2", "tab3", "tab4", "tab5", "tab6", "tab7", "tab8", "tab9",
                 ];
                 let k = msg["k"].as_str().unwrap_or("");
@@ -2111,6 +2170,67 @@ impl Browser {
                 let url = s("url");
                 lock(&self.store).settings.bookmarks.retain(|b| b.url != url);
                 self.save_settings();
+                self.push_bookmarks();
+            }
+            "edit_bookmark" => {
+                let (url, title, folder) = (s("url"), s("title"), s("folder"));
+                {
+                    let mut d = lock(&self.store);
+                    if let Some(b) = d.settings.bookmarks.iter_mut().find(|b| b.url == url) {
+                        if !title.trim().is_empty() {
+                            b.title = title.trim().chars().take(200).collect();
+                        }
+                        b.folder = folder.trim().chars().take(100).collect();
+                    }
+                }
+                self.save_settings();
+                self.push_bookmarks();
+            }
+            // posun záložky před jinou (šipka na stránce Záložky)
+            "move_bookmark" => {
+                let (url, before) = (s("url"), s("before"));
+                {
+                    let list = &mut lock(&self.store).settings.bookmarks;
+                    if let Some(from) = list.iter().position(|b| b.url == url).filter(|_| url != before) {
+                        let mut item = list.remove(from);
+                        let to = list.iter().position(|b| b.url == before);
+                        if let Some(to) = to {
+                            item.folder = list[to].folder.clone();
+                        }
+                        list.insert(to.unwrap_or(list.len()), item);
+                    }
+                }
+                self.save_settings();
+                self.push_bookmarks();
+            }
+            "set_bookmarks_bar" => self.show_bookmarks_bar(msg["on"].as_bool().unwrap_or(false)),
+            "import_bookmarks" | "import_bookmarks_file" | "export_bookmarks" if store::is_private() => {
+                self.toast("Záložky se spravují v běžném okně Ferroxu");
+            }
+            "import_bookmarks" => {
+                let name = s("source");
+                let list = bookmarks::sources().iter().find(|x| x.name == name).and_then(|x| x.load());
+                self.import_bookmarks(list);
+            }
+            "import_bookmarks_file" => {
+                let file = rfd::FileDialog::new()
+                    .set_title("Soubor se záložkami")
+                    .add_filter("Záložky (HTML)", &["html", "htm"])
+                    .pick_file();
+                if let Some(file) = file {
+                    let list = std::fs::read(file).ok().map(|b| bookmarks::from_html(&String::from_utf8_lossy(&b)));
+                    self.import_bookmarks(list);
+                }
+            }
+            "export_bookmarks" => {
+                let html = bookmarks::to_html(&lock(&self.store).settings.bookmarks);
+                let mut dialog = rfd::FileDialog::new().set_title("Uložit záložky").set_file_name("ferrox-zalozky.html");
+                if let Some(dir) = dirs::download_dir() {
+                    dialog = dialog.set_directory(dir);
+                }
+                if let Some(file) = dialog.save_file() {
+                    self.toast(if std::fs::write(file, html).is_ok() { "Záložky uloženy do souboru" } else { "Soubor se nepodařilo uložit" });
+                }
             }
             "clear_history" => {
                 let mut d = lock(&self.store);
@@ -2871,6 +2991,10 @@ impl Browser {
         if self.servo_tab_active().is_none() || !self.content_focused {
             return true;
         }
+        #[cfg(target_os = "linux")]
+        if ev.state == ElementState::Pressed {
+            self.mods = self.key_mods.get();
+        }
         if ev.state == ElementState::Pressed {
             if let Some(cmd) = shortcut(ev, self.mods) {
                 return self.command(cmd);
@@ -2954,7 +3078,16 @@ impl Browser {
                 };
                 let cmd = msg["cmd"].as_str().unwrap_or("");
                 match cmd {
-                    "ready" => self.push_state(),
+                    "ready" => {
+                        self.push_state();
+                        self.push_bookmarks();
+                    }
+                    // prostřední tlačítko na záložce v liště
+                    "openbg" => {
+                        if let Some(url) = msg["url"].as_str() {
+                            self.new_tab(url, false);
+                        }
+                    }
                     "navigate" => {
                         if let Some(input) = msg["input"].as_str() {
                             self.navigate(input);
@@ -3254,6 +3387,7 @@ fn page_title(page: &str) -> &'static str {
         "stity" => "Štíty",
         "nastaveni" => "Nastavení",
         "hesla" => "Hesla",
+        "zalozky" => "Záložky",
         _ => "Nová karta",
     }
 }
@@ -3433,6 +3567,9 @@ fn shortcut(ev: &tao::event::KeyEvent, mods: ModifiersState) -> Option<&'static 
         }
         if shift && ev.physical_key == C::KeyN {
             return Some("private");
+        }
+        if shift && ev.physical_key == C::KeyB {
+            return Some("bookmarksbar");
         }
         if shift && ev.physical_key == C::KeyC {
             return Some("copylink");
@@ -4100,6 +4237,30 @@ fn main() -> wry::Result<()> {
         fixed
     };
     #[cfg(target_os = "linux")]
+    let key_mods = {
+        use gtk::{gdk::ModifierType, prelude::*};
+        use tao::platform::unix::WindowExtUnix;
+        let mods = Rc::new(std::cell::Cell::new(ModifiersState::empty()));
+        let shared = mods.clone();
+        window.gtk_window().connect_key_press_event(move |_, ev| {
+            let state = ev.state();
+            let mut m = ModifiersState::empty();
+            for (gdk, tao) in [
+                (ModifierType::CONTROL_MASK, ModifiersState::CONTROL),
+                (ModifierType::SHIFT_MASK, ModifiersState::SHIFT),
+                (ModifierType::MOD1_MASK, ModifiersState::ALT),
+                (ModifierType::SUPER_MASK, ModifiersState::SUPER),
+            ] {
+                if state.contains(gdk) {
+                    m |= tao;
+                }
+            }
+            shared.set(m);
+            gtk::glib::Propagation::Proceed
+        });
+        mods
+    };
+    #[cfg(target_os = "linux")]
     let ui = {
         use wry::WebViewBuilderExtUnix;
         ui.build_gtk(&fixed)?
@@ -4154,6 +4315,7 @@ fn main() -> wry::Result<()> {
         blocker
     };
 
+    let bookmarks_bar = lock(&store).settings.bookmarks_bar;
     let mut browser = Browser {
         window,
         web_context,
@@ -4199,6 +4361,7 @@ fn main() -> wry::Result<()> {
         tor_status: tor::Status::default(),
         bg_after: None,
         secondary,
+        bookmarks_bar,
         sleep_check: Instant::now(),
         relayout_at: Vec::new(),
         session_saved: (Vec::new(), 0),
@@ -4215,6 +4378,8 @@ fn main() -> wry::Result<()> {
         last_title_click: None,
         #[cfg(target_os = "linux")]
         fixed,
+        #[cfg(target_os = "linux")]
+        key_mods,
         #[cfg(target_os = "macos")]
         _menu: mac_menu(),
     };

@@ -179,6 +179,8 @@
   .top .ico img { width: 16px; height: 16px; }
   #topLabel { margin-top: 34px; }
   .section-label[hidden] { display: none; }
+  .section-label a { margin-left: 10px; color: var(--accent); font-weight: 500; font-size: 13.5px; text-decoration: none; }
+  .section-label a:hover { text-decoration: underline; }
   .empty {
     width: 100%; padding: 24px; border-radius: 20px; text-align: center; color: var(--faint); font-size: 14px;
     border: 1px dashed var(--control);
@@ -256,7 +258,7 @@
       <a href="nastaveni"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>Nastavení</a>
     </nav>
 
-    <div class="section-label">Záložky <span id="bmCount"></span></div>
+    <div class="section-label">Záložky <span id="bmCount"></span><a href="zalozky" id="bmAll">Všechny</a></div>
     <div class="grid" id="grid"></div>
 
     <div class="section-label" id="topLabel" hidden>Často navštěvované</div>
@@ -283,6 +285,7 @@
   }
   const BOOKMARKS = /*BOOKMARKS*/[];
   const TOP = /*TOP*/[];
+  const MORE = /*MORE*/0;   // záložky ve složkách (na nové kartě nejsou)
   const TOTAL = /*TOTAL*/0;
   const SEARCH = /*SEARCH*/"https://www.google.com/search?q=";
   const ENGINE = /*ENGINE*/"servo";
@@ -342,6 +345,7 @@
   const grid = document.getElementById('grid');
   const X = '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>';
   document.getElementById('bmCount').textContent = BOOKMARKS.length ? BOOKMARKS.length : '';
+  if (MORE) document.getElementById('bmAll').textContent = `Všechny (${BOOKMARKS.length + MORE})`;
   if (!BOOKMARKS.length) {
     grid.outerHTML = '<div class="empty">Zatím žádné záložky. Na libovolné stránce klikni na hvězdičku nebo zmáčkni <kbd>Ctrl</kbd>+<kbd>D</kbd>.</div>';
   }

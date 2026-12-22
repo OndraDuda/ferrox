@@ -49,7 +49,7 @@ pub fn api_token_ok(given: &str) -> bool {
 }
 
 /// Interní stránky, které existují.
-pub const PAGES: &[&str] = &["newtab", "historie", "stazene", "hesla", "stity", "nastaveni"];
+pub const PAGES: &[&str] = &["newtab", "historie", "stazene", "hesla", "stity", "nastaveni", "zalozky"];
 
 /// Weby, které Servo zatím nezvládá (video, videohovory, náročné webové aplikace).
 /// Když je zapnutý „automatický režim“, otevřou se rovnou v systémovém enginu.
@@ -206,7 +206,8 @@ fn top_sites(data: &Data) -> Vec<serde_json::Value> {
 pub fn render(page: &str, data: &Data, total_blocked: u64, engine: EngineKind) -> String {
     match page {
         "newtab" => NEWTAB_HTML
-            .replace("/*BOOKMARKS*/[]", &js(&json!(data.settings.bookmarks)))
+            .replace("/*BOOKMARKS*/[]", &js(&json!(data.settings.bookmarks.iter().filter(|b| b.folder.is_empty()).take(48).collect::<Vec<_>>())))
+            .replace("/*MORE*/0", &data.settings.bookmarks.len().saturating_sub(data.settings.bookmarks.iter().filter(|b| b.folder.is_empty()).take(48).count()).to_string())
             .replace("/*TOP*/[]", &js(&json!(top_sites(data))))
             .replace("/*TOTAL*/0", &total_blocked.to_string())
             .replace("/*SEARCH*/\"https://www.google.com/search?q=\"", &js(&json!(data.search_url())))
@@ -241,6 +242,11 @@ fn page_data(page: &str, data: &Data, total_blocked: u64) -> serde_json::Value {
             let items: Vec<_> = data.downloads.iter().rev().collect();
             json!({ "downloads": items, "folder": dirs::download_dir().map(|p| p.display().to_string()) })
         }
+        "zalozky" => json!({
+            "bookmarks": s.bookmarks,
+            "bar": s.bookmarks_bar,
+            "sources": crate::bookmarks::sources().iter().map(|x| x.name.clone()).collect::<Vec<_>>(),
+        }),
         "stity" => {
             let mut top: Vec<_> = s.blocked_domains.iter().collect();
             top.sort_by(|a, b| b.1.cmp(a.1));
@@ -366,7 +372,7 @@ mod tests {
     #[test]
     fn stranky_escapuji() {
         let mut data = Data::default();
-        data.settings.bookmarks.push(crate::store::Bookmark { title: "</script><b>".into(), url: "https://x.cz".into() });
+        data.settings.bookmarks.push(crate::store::Bookmark { title: "</script><b>".into(), url: "https://x.cz".into(), folder: String::new() });
         let html = render("newtab", &data, 42, EngineKind::Servo);
         assert!(!html.contains("</script><b>"));
         assert!(html.contains("const TOTAL = 42;"));

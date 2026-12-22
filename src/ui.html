@@ -125,7 +125,7 @@
 
   /* nabídka karty: pravé tlačítko na kartě, ukáže se na místě adresního řádku */
   #tabmenu {
-    position: fixed; left: 0; right: 0; top: 42px; bottom: 0; z-index: 4; display: none; align-items: center; gap: 4px;
+    position: fixed; left: 0; right: 0; top: 42px; height: 48px; z-index: 4; display: none; align-items: center; gap: 4px;
     padding: 0 10px; background: var(--surface); border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: none;
   }
   #tabmenu::-webkit-scrollbar { display: none; }
@@ -323,6 +323,23 @@
   #ask button.main { background: var(--ink); color: var(--ground); }
   #ask button.main:hover { background: #fff; }
 
+  /* ================= lišta záložek ================= */
+  #marks {
+    height: 36px; display: none; align-items: center; gap: 2px; padding: 0 8px; overflow: hidden;
+    background: var(--surface); border-bottom: 1px solid var(--line);
+  }
+  body.marks #marks { display: flex; }
+  body.marks #bar { border-bottom-color: transparent; }
+  #marks button {
+    display: flex; align-items: center; gap: 7px; height: 28px; max-width: 170px; padding: 0 10px 0 7px; border-radius: 999px;
+    font-size: 12.5px; color: var(--muted); flex: none; transition: background .15s, color .15s;
+  }
+  #marks button:hover { background: var(--raised); color: var(--ink); }
+  #marks button span.n { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #marks svg { width: 15px; height: 15px; color: var(--faint); }
+  #marks .hint { padding: 0 8px; font-size: 12.5px; color: var(--faint); }
+  #marks .all { margin-left: auto; padding: 0 10px; }
+
   /* načítání – tenký modrý proužek pod lištou */
   #progress {
     position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; overflow: hidden;
@@ -458,6 +475,7 @@
 
     <div id="progress"></div>
   </div>
+  <div id="marks"></div>
   <div id="tabmenu" role="menu"></div>
   <div id="toast"></div>
   <div id="ask"><svg viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M17 6l3 3M15 8l2 2"/></svg><span class="txt"></span></div>
@@ -695,6 +713,72 @@
     }
   }, true);
 
+  // ---------- lišta záložek: záložky bez složky, pak složky; složka se rozbalí na místě
+  let marks = [];
+  let marksFolder = '';
+  const ICON_FOLDER = '<svg viewBox="0 0 24 24"><path d="M3 7.5a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
+  function renderMarks() {
+    const box = $('marks');
+    if (!document.body.classList.contains('marks')) { box.replaceChildren(); return; }
+    const kids = [];
+    const button = (icon, text, title, click) => {
+      const b = document.createElement('button');
+      if (typeof icon === 'string') b.innerHTML = icon; else b.append(icon);
+      if (text) { const n = document.createElement('span'); n.className = 'n'; n.textContent = text; b.append(n); }
+      b.title = title;
+      b.onclick = click;
+      kids.push(b);
+      return b;
+    };
+    if (marksFolder) {
+      button('<svg viewBox="0 0 24 24"><path d="M19 12H5M11 18l-6-6 6-6"/></svg>', marksFolder, 'Zpět na lištu záložek', () => { marksFolder = ''; renderMarks(); });
+    }
+    const hostOf = (u) => { try { return new URL(u).hostname.replace(/^www\./, ''); } catch (_) { return ''; } };
+    for (const m of marks.filter((b) => (b.folder || '') === marksFolder)) {
+      const host = hostOf(m.url);
+      const ico = document.createElement('span');
+      ico.className = 'fav';
+      const letter = () => { ico.textContent = (host || m.title).charAt(0).toUpperCase(); };
+      if (document.body.classList.contains('private') || !host) letter();
+      else {
+        const img = new Image();
+        img.src = 'https://icons.duckduckgo.com/ip3/' + host + '.ico';
+        img.onerror = letter;
+        ico.append(img);
+      }
+      const b = button(ico, m.title, m.title + '\n' + m.url, () => send('navigate', { input: m.url }));
+      b.onauxclick = (e) => { if (e.button === 1) send('openbg', { url: m.url }); };
+    }
+    if (!marksFolder) {
+      for (const f of [...new Set(marks.map((b) => b.folder).filter(Boolean))]) {
+        button(ICON_FOLDER, f.split(' / ').pop(), 'Složka ' + f, () => { marksFolder = f; renderMarks(); });
+      }
+      if (!marks.length) {
+        const h = document.createElement('span');
+        h.className = 'hint';
+        h.textContent = 'Zatím žádné záložky – přidáš je hvězdičkou v adresním řádku';
+        kids.push(h);
+      }
+    }
+    button('', 'Všechny záložky', 'Hledat, třídit a importovat záložky', () => send('bookmarks')).classList.add('all');
+    box.replaceChildren(...kids);
+    fitMarks();
+  }
+  // co se nevejde, se schová (všechno je na stránce Záložky)
+  function fitMarks() {
+    const box = $('marks');
+    const items = [...box.children];
+    const all = items.at(-1);
+    if (!all) return;
+    items.forEach((b) => { b.style.display = ''; });
+    const limit = all.getBoundingClientRect().left - 4;
+    let room = true;
+    items.slice(0, -1).forEach((b) => {
+      if (room && b.getBoundingClientRect().right > limit) room = false;
+      if (!room) b.style.display = 'none';
+    });
+  }
+
   window.rb = {
     render(s) {
       state = s;
@@ -799,6 +883,12 @@
       t.classList.add('on');
       clearTimeout(t._h);
       t._h = setTimeout(() => t.classList.remove('on'), 3200);
+    },
+    bookmarks(list) {
+      document.body.classList.toggle('marks', !!list);
+      marks = list || [];
+      if (marksFolder && !marks.some((b) => b.folder === marksFolder)) marksFolder = '';
+      renderMarks();
     },
     focusUrl() {
       urlEl.focus();
@@ -1031,7 +1121,7 @@
   addEventListener('mousedown', () => send('uifocus'));
   // (macOS: dvojklik na prázdnou lištu = zvětšit okno podle systému, ne nová karta)
   tabsEl.addEventListener('dblclick', (e) => { if (e.target === tabsEl && !(state && state.platform === 'mac')) send('newtab'); });
-  addEventListener('resize', () => state && renderTabs(state.tabs));
+  addEventListener('resize', () => { if (state) renderTabs(state.tabs); if (marks.length) fitMarks(); });
   // kolečko myši nad kartami = přepínání karet
   let wheelSum = 0, wheelAt = 0;
   tabsEl.addEventListener('wheel', (e) => {
@@ -1056,6 +1146,7 @@
     else if (!mod && e.altKey && e.shiftKey && e.code === 'KeyN') c = 'tor';
     else if (mod && !e.altKey && !e.shiftKey && e.code === 'KeyN') c = 'window';
     else if (mod && !e.altKey && e.shiftKey && e.code === 'KeyC') c = 'copylink';
+    else if (mod && !e.altKey && e.shiftKey && e.code === 'KeyB') c = 'bookmarksbar';
     else if (mod && !e.altKey && (k === '+' || k === '=')) c = 'zoomin';
     else if (mod && !e.altKey && k === '-') c = 'zoomout';
     else if (mod && !e.altKey && k === '0') c = 'zoomreset';
