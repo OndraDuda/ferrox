@@ -2,7 +2,7 @@
 //! přes `Shields::should_block` a reklamy/trackery dostanou místo odpovědi 403.
 
 use crate::shields::Shields;
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 use webview2_com::{
     Microsoft::Web::WebView2::Win32::*, NavigationStartingEventHandler, WebResourceRequestedEventHandler,
     take_pwstr,
@@ -13,16 +13,31 @@ use windows::{
 };
 use wry::WebViewExtWindows;
 
-pub fn install(webview: &wry::WebView, shields: Rc<Shields>, tab_id: u32) -> windows::core::Result<()> {
+pub fn install(webview: &wry::WebView, shields: Rc<Shields>, slot: Rc<Cell<u32>>) -> windows::core::Result<()> {
     let core = webview.webview();
     let env = webview.environment();
 
     unsafe {
-        // Zachytávat všechny požadavky ze všech typů zdrojů.
-        core.AddWebResourceRequestedFilter(&HSTRING::from("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
+        // Každý zachycený požadavek musí tam a zpátky mezi procesem WebView2 a oknem Ferroxu a stránka
+        // na to čeká. Styly a písma proto necháme být: reklamy v nich nejsou (dotahují si je až reklamní
+        // skripty a rámy, které se zablokují) a přitom na nich závisí, kdy se stránka vůbec ukáže.
+        for context in [
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA,
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH,
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_EVENT_SOURCE,
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET,
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING,
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER,
+        ] {
+            core.AddWebResourceRequestedFilter(&HSTRING::from("*"), context)?;
+        }
 
         // Zapamatovat si hlavní navigaci, aby se nezablokovala stránka, kterou uživatel sám otevírá.
-        let nav_shields = shields.clone();
+        let (nav_shields, nav_slot) = (shields.clone(), slot.clone());
         let mut nav_token = 0i64;
         core.add_NavigationStarting(
             &NavigationStartingEventHandler::create(Box::new(move |_, args| {
@@ -30,6 +45,7 @@ pub fn install(webview: &wry::WebView, shields: Rc<Shields>, tab_id: u32) -> win
                     let mut uri = PWSTR::null();
                     args.Uri(&mut uri)?;
                     let uri = take_pwstr(uri);
+                    let tab_id = nav_slot.get();
                     nav_shields.reset_tab(tab_id, &uri); // nová stránka → počítadlo od nuly
                     nav_shields.main_nav.borrow_mut().insert(tab_id, uri);
                 }
@@ -44,6 +60,7 @@ pub fn install(webview: &wry::WebView, shields: Rc<Shields>, tab_id: u32) -> win
                 let Some(args) = args else {
                     return Ok(());
                 };
+                let tab_id = slot.get();
                 let request = args.Request()?;
 
                 let mut uri = PWSTR::null();
@@ -71,10 +88,8 @@ pub fn install(webview: &wry::WebView, shields: Rc<Shields>, tab_id: u32) -> win
 
                 let request_type = match ctx {
                     c if c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT => "subdocument",
-                    c if c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET => "stylesheet",
                     c if c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE => "image",
                     c if c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA => "media",
-                    c if c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT => "font",
                     c if c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT => "script",
                     c if c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST => "xmlhttprequest",
                     c if c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH => "xmlhttprequest",

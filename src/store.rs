@@ -129,6 +129,9 @@ pub struct Settings {
     /// Po kolika minutách bez použití se karta uspí (uvolní paměť). 0 = nikdy.
     #[serde(default = "default_sleep")]
     pub sleep_minutes: u32,
+    /// Připojovat se k serverům dopředu (při psaní známé adresy a najetí na odkaz).
+    #[serde(default = "yes")]
+    pub preconnect: bool,
 }
 
 fn default_sleep() -> u32 {
@@ -166,6 +169,7 @@ impl Default for Settings {
             bookmarks_bar: false,
             zoom: HashMap::new(),
             sleep_minutes: default_sleep(),
+            preconnect: true,
         }
     }
 }
@@ -222,6 +226,19 @@ fn modified(path: &std::path::Path) -> Option<SystemTime> {
     fs::metadata(path.with_extension("bin")).and_then(|m| m.modified()).ok()
 }
 
+/// Dokončí uložení (`tmp` → `bin`) a zapamatuje si čas – najednou, ať si mezi tím hlavní vlákno
+/// nemyslí, že soubor změnilo jiné okno.
+fn replace_file(tmp: &std::path::Path, path: &std::path::Path) -> bool {
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if fs::rename(tmp, path.with_extension("bin")).is_err() {
+        return false;
+    }
+    if let Some(t) = modified(path) {
+        seen.get_or_insert_default().insert(path.to_path_buf(), t);
+    }
+    true
+}
+
 fn mark_seen(path: &std::path::Path) {
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(t) = modified(path) {
@@ -259,21 +276,84 @@ fn read_json<T: for<'de> Deserialize<'de> + Default>(path: PathBuf) -> T {
         .unwrap_or_default()
 }
 
-/// Uloží soubor profilu zašifrovaný (ChaCha20-Poly1305, klíč v trezoru systému).
+/// Úloha pro vlákno, které zapisuje profil na disk.
+enum Job {
+    Write(PathBuf, zeroize::Zeroizing<Vec<u8>>),
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+static WRITER: Mutex<Option<std::sync::mpsc::Sender<Job>>> = Mutex::new(None);
+
+fn enqueue(job: Job) -> Result<(), Job> {
+    let mut writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    if writer.is_none() {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        let thread = std::thread::Builder::new().name("ukladani".into()).spawn(move || {
+            while let Ok(first) = rx.recv() {
+                // víc uložení stejného souboru za sebou → stačí to poslední
+                let mut jobs = vec![first];
+                jobs.extend(rx.try_iter());
+                let mut last: Vec<(PathBuf, zeroize::Zeroizing<Vec<u8>>)> = Vec::new();
+                let mut done = Vec::new();
+                for job in jobs {
+                    match job {
+                        Job::Write(path, json) => {
+                            last.retain(|(p, _)| *p != path);
+                            last.push((path, json));
+                        }
+                        Job::Flush(tx) => done.push(tx),
+                    }
+                }
+                for (path, json) in last {
+                    write_now(&path, &json);
+                }
+                for tx in done {
+                    let _ = tx.send(());
+                }
+            }
+        });
+        if thread.is_err() {
+            return Err(job);
+        }
+        *writer = Some(tx);
+    }
+    match writer.as_ref() {
+        Some(tx) => tx.send(job).map_err(|e| e.0),
+        None => Err(job),
+    }
+}
+
+/// Počká, až bude všechno uložené (před zavřením, otevřením dalšího okna a aktualizací).
+pub fn flush() {
+    if WRITER.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    if enqueue(Job::Flush(tx)).is_ok() {
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(10));
+    }
+}
+
+/// Uloží soubor profilu zašifrovaný. Šifrování a zápis běží na vedlejším vlákně – historie se
+/// ukládá po každé načtené stránce a pomalý disk (antivirus) by jinak zasekl celé okno.
 fn write_json<T: Serialize>(path: PathBuf, value: &T) {
     if is_private() {
         return;
     }
     let Ok(json) = serde_json::to_vec(value) else { return };
-    let json = zeroize::Zeroizing::new(json);
-    let Some(data) = crate::crypto::seal(&json) else { return };
-    let enc = path.with_extension("bin");
+    if let Err(Job::Write(path, json)) = enqueue(Job::Write(path, zeroize::Zeroizing::new(json))) {
+        write_now(&path, &json);
+    }
+}
+
+/// Zašifruje (ChaCha20-Poly1305, klíč v trezoru systému) a zapíše.
+fn write_now(path: &std::path::Path, json: &[u8]) {
+    let Some(data) = crate::crypto::seal(json) else { return };
     // nejdřív do dočasného souboru, ať se při pádu nerozbije původní
     let tmp = path.with_extension("tmp");
-    if fs::write(&tmp, data).is_ok() && fs::rename(&tmp, &enc).is_ok() {
-        mark_seen(&path);
+    if fs::write(&tmp, data).is_ok() && replace_file(&tmp, path) {
         // starý nešifrovaný soubor pryč
-        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path);
     }
 }
 

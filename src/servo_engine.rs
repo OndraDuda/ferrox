@@ -14,6 +14,7 @@ use crate::{
     store::{EngineKind, Store, lock},
     surface::ServoSurface,
 };
+use embedder_traits::user_contents::UserStyleSheet;
 use euclid::Scale;
 use servo::{
     Code, ContextMenu, CreateNewWebViewRequest, Cursor, EmbedderControl, EmbedderControlId,
@@ -23,7 +24,15 @@ use servo::{
     WebResourceResponse, WebView, WebViewBuilder, WebViewDelegate, WebViewPoint, WheelDelta, WheelEvent,
     WheelMode, WindowRenderingContext,
 };
-use std::{cell::RefCell, rc::Rc, str::FromStr, sync::atomic::Ordering};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    str::FromStr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use tao::{dpi::PhysicalSize, event_loop::EventLoopProxy};
 use url::Url;
 
@@ -37,6 +46,11 @@ const IPC_SHIM: &str = r#"
 })();
 "#;
 
+/// Weby, které si o tmavý vzhled neřeknou, mají mít výchozí barvy světlé (tak to dělají všechny
+/// prohlížeče). Servo se v tmavém režimu řídí jen nastavením, takže prosté stránky měly světlý text
+/// na bílém pozadí. Vlastní `color-scheme` stránky má přednost.
+const BASE_CSS: &str = ":root { color-scheme: light; }";
+
 /// Vyzvednutí zpráv ze stránky (vrací JSON pole řetězců nebo prázdný řetězec).
 pub const POLL_JS: &str =
     "(() => { const q = window.__ferroxQ; if (!q || !q.length) return ''; return JSON.stringify(q.splice(0)); })()";
@@ -44,6 +58,8 @@ pub const POLL_JS: &str =
 /// Události od Serva pro hlavní smyčku.
 pub enum SEvent {
     Url(u32, String),
+    /// karta si vyžádala novou stránku (ještě před odpovědí serveru)
+    Navigating(u32),
     Title(u32, String),
     Load(u32, LoadStatus),
     Frame,
@@ -65,14 +81,18 @@ pub enum SEvent {
 
 pub type Queue = Rc<RefCell<Vec<SEvent>>>;
 
-struct Waker(EventLoopProxy<UserEvent>);
+/// Budí hlavní smyčku. Servo volá `wake()` i tisíckrát za načtení stránky; dokud předchozí
+/// probuzení čeká ve frontě, další nemá smysl posílat.
+struct Waker(EventLoopProxy<UserEvent>, Arc<AtomicBool>);
 
 impl EventLoopWaker for Waker {
     fn clone_box(&self) -> Box<dyn EventLoopWaker> {
-        Box::new(Waker(self.0.clone()))
+        Box::new(Waker(self.0.clone(), self.1.clone()))
     }
     fn wake(&self) {
-        let _ = self.0.send_event(UserEvent::ServoWake);
+        if !self.1.swap(true, Ordering::AcqRel) {
+            let _ = self.0.send_event(UserEvent::ServoWake);
+        }
     }
 }
 
@@ -85,6 +105,7 @@ pub struct ServoEngine {
     shields: Rc<Shields>,
     store: Store,
     pub scale: f32,
+    waking: Arc<AtomicBool>,
 }
 
 impl ServoEngine {
@@ -110,6 +131,7 @@ impl ServoEngine {
             return None;
         }
 
+        crate::startup_mark("OpenGL");
         let mut opts = Opts::default();
         // cookies, localStorage a cache Serva – anonymní okno bez složky = všechno jen v paměti
         if !crate::store::is_private() {
@@ -118,14 +140,19 @@ impl ServoEngine {
             opts.config_dir = Some(dir);
         }
 
+        let waking = Arc::new(AtomicBool::new(false));
         let servo = ServoBuilder::default()
             .opts(opts)
             .preferences(web_preferences())
-            .event_loop_waker(Box::new(Waker(proxy)))
+            .event_loop_waker(Box::new(Waker(proxy, waking.clone())))
             .build();
 
+        crate::startup_mark("Servo sestavené");
         let ucm = Rc::new(UserContentManager::new(&servo));
         ucm.add_script(Rc::new(UserScript::new(format!("{IPC_SHIM}\n{content_js}"), None)));
+        if let Ok(url) = Url::parse("https://ferrox.internal/zaklad.css") {
+            ucm.add_stylesheet(Rc::new(UserStyleSheet::new(BASE_CSS.to_string(), url)));
+        }
 
         Some(Self {
             servo,
@@ -136,7 +163,20 @@ impl ServoEngine {
             shields,
             store,
             scale: scale as f32,
+            waking,
         })
+    }
+
+    /// Nechá Servo zpracovat jeho zprávy.
+    pub fn spin(&self) {
+        // (nulovat před zpracováním – co přijde během něj, vyvolá další probuzení)
+        self.waking.store(false, Ordering::Release);
+        self.servo.spin_event_loop();
+    }
+
+    /// Smaže stažené soubory stránek z paměti i z disku (cookies a přihlášení zůstanou).
+    pub fn clear_cache(&self) {
+        self.servo.network_manager().clear_cache();
     }
 
     fn delegate(&self, tab: u32) -> Rc<TabDelegate> {
@@ -186,6 +226,36 @@ impl ServoEngine {
             webview.paint();
             self.ctx.present();
         }
+    }
+
+    /// Vykreslí stránku, ale na obrazovku ji pustí, jen když `show` řekne ano (viz `Browser::hold`).
+    /// Vrací, jestli se ukázala.
+    pub fn paint_if(&self, webview: &WebView, show: impl FnOnce(&Self) -> bool) -> bool {
+        if self.ctx.make_current().is_err() {
+            return false;
+        }
+        webview.paint();
+        let show = show(self);
+        if show {
+            self.ctx.present();
+        }
+        show
+    }
+
+    /// Je v právě vykresleném snímku něco jiného než jednobarevná plocha? Porovnají se tenké
+    /// vodorovné řádky s rozestupem menším, než je výška běžného textu.
+    pub fn has_content(&self) -> bool {
+        let size = self.ctx.size();
+        let (w, h) = (size.width as i32, size.height as i32);
+        let step = ((13.0 * self.scale) as i32).max(8);
+        let mut first: Option<[u8; 4]> = None;
+        (0..h).step_by(step as usize).any(|y| {
+            let line = servo::DeviceIntRect::new(servo::DeviceIntPoint::new(0, y), servo::DeviceIntPoint::new(w, y + 1));
+            let Some(image) = self.ctx.read_to_image(line) else { return true };
+            let (pixels, _) = image.as_raw().as_chunks::<4>();
+            let color = *first.get_or_insert_with(|| pixels.first().copied().unwrap_or_default());
+            pixels.iter().any(|p| *p != color)
+        })
     }
 
     pub fn resize(&self, size: PhysicalSize<u32>) {
@@ -244,6 +314,18 @@ fn web_preferences() -> Preferences {
     // layout využije víc jader (výchozí jsou 3 vlákna), ale nechá jádro pro okno a JavaScript
     let cores = std::thread::available_parallelism().map(|n| n.get() as u64).unwrap_or(4);
     p.layout_threads = cores.saturating_sub(2).clamp(3, 6);
+    // stažené soubory stránek (obrázky, styly, skripty, písma) si pamatovat i na disku – při další
+    // návštěvě se nestahují znovu. V anonymním okně jen v paměti.
+    if !crate::store::is_private() {
+        p.network_http_disk_cache = data_dir().join("servo").join("cache.sqlite3").display().to_string();
+        p.network_http_disk_cache_size = 400 * 1024 * 1024;
+        // co je na disku, nemusí všechno ležet i v paměti
+        p.network_http_cache_size = 1500;
+    }
+    // víc souběžné práce při načítání (výchozí hodnoty počítají s malými zařízeními)
+    p.thread_pool_workers_max = cores.clamp(4, 8);
+    p.thread_pool_async_runtime_workers_max = cores.clamp(4, 8);
+    p.thread_pool_webrender_workers_max = cores.clamp(2, 6);
     // gamepady nepotřebujeme – vlákno, které je pořád dokola zjišťuje, by jen pálilo procesor
     p.dom_gamepad_enabled = false;
     // historie Zpět/Vpřed drží celé stránky v paměti – 10 kroků stačí (výchozí 20)
@@ -316,6 +398,13 @@ impl WebViewDelegate for TabDelegate {
 
     fn notify_page_title_changed(&self, _: WebView, title: Option<String>) {
         self.push(SEvent::Title(self.tab, title.unwrap_or_default()));
+    }
+
+    /// Myš je nad odkazem → připojit se k jeho serveru dřív, než uživatel klikne.
+    fn notify_status_text_changed(&self, _: WebView, status: Option<String>) {
+        if let Some(url) = status {
+            crate::warm_up(&self.store, &url);
+        }
     }
 
     fn notify_load_status_changed(&self, _: WebView, status: LoadStatus) {
@@ -392,6 +481,7 @@ impl WebViewDelegate for TabDelegate {
         if request.is_for_main_frame {
             // interní stránky Ferroxu
             if let Some(page) = pages::internal_page(&url) {
+                self.push(SEvent::Navigating(self.tab));
                 let html = {
                     let data = lock(&self.store);
                     pages::render(&page, &data, self.shields.total_blocked.load(Ordering::Relaxed), EngineKind::Servo)
@@ -426,6 +516,7 @@ impl WebViewDelegate for TabDelegate {
                     self.shields.reset_tab(self.tab, &url);
                 }
                 self.shields.main_nav.borrow_mut().insert(self.tab, url);
+                self.push(SEvent::Navigating(self.tab));
             }
             return;
         }

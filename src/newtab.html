@@ -42,7 +42,6 @@
   header {
     display: flex; align-items: center; justify-content: space-between; gap: 16px;
     padding: 20px clamp(18px, 4vw, 40px);
-    animation: rise .5s var(--ease-out) both;
   }
   .brand { display: flex; align-items: center; gap: 10px; font-weight: 650; font-size: 15px; letter-spacing: -.02em; }
   .brand .mark { width: 26px; height: 26px; }
@@ -66,14 +65,13 @@
     display: flex; flex-direction: column; align-items: center;
     padding-top: clamp(28px, 10vh, 120px);
   }
-  .greet { color: var(--accent); font-size: 15px; font-weight: 550; animation: rise .5s var(--ease-out) .04s both; }
+  .greet { color: var(--accent); font-size: 15px; font-weight: 550; }
   .clock {
     margin-top: 4px; font-weight: 650; font-size: clamp(68px, 12vw, 120px); line-height: 1;
     letter-spacing: -.045em; font-variant-numeric: tabular-nums;
-    animation: rise .55s var(--ease-out) .08s both;
   }
   .clock .sep { color: var(--faint); }
-  .date { margin-top: 10px; color: var(--muted); font-size: 15px; animation: rise .55s var(--ease-out) .12s both; }
+  .date { margin-top: 10px; color: var(--muted); font-size: 15px; }
   .date::first-letter { text-transform: uppercase; }
 
   /* hledání */
@@ -83,7 +81,6 @@
     border-radius: 999px; background: var(--surface); border: 1px solid var(--line);
     box-shadow: var(--shadow-card);
     transition: border-color .2s, box-shadow .2s;
-    animation: rise .55s var(--ease-out) .16s both;
   }
   form:hover { border-color: var(--control); }
   form:focus-within { border-color: var(--accent); box-shadow: 0 0 0 4px rgba(var(--accent-rgb), .16); }
@@ -108,7 +105,6 @@
     display: none; margin-top: 16px; width: 100%; padding: 16px 18px; border-radius: 20px;
     background: var(--surface); box-shadow: var(--shadow-card);
     color: var(--muted); font-size: 14px; line-height: 1.55;
-    animation: rise .55s var(--ease-out) .22s both;
   }
   .note b { color: var(--ink); font-weight: 600; }
   .note p + p { margin-top: 6px; font-size: 13px; color: var(--faint); }
@@ -124,7 +120,7 @@
   body.private:not(.tor) .note.incog { display: block; }
   body.tor .note.tor { display: block; }
 
-  .quick { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; margin: 18px 0 4px; animation: rise .55s var(--ease-out) .2s both; }
+  .quick { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; margin: 18px 0 4px; }
   .quick a {
     display: flex; align-items: center; gap: 7px; padding: 7px 14px 7px 11px; border-radius: 999px;
     color: var(--muted); text-decoration: none; font-size: 13.5px; font-weight: 500;
@@ -136,7 +132,6 @@
   /* záložky */
   .section-label {
     align-self: flex-start; margin: 44px 0 12px 4px; font-size: 14px; font-weight: 600; color: var(--ink);
-    animation: rise .55s var(--ease-out) .26s both;
   }
   .section-label span { color: var(--faint); font-weight: 500; }
   .grid {
@@ -148,7 +143,6 @@
     padding: 18px 10px 14px; border-radius: 20px; text-decoration: none; color: inherit;
     background: var(--surface); box-shadow: var(--shadow-card);
     transition: transform .25s var(--ease-out), box-shadow .25s, background .25s;
-    animation: rise .5s var(--ease-out) both;
   }
   .tile:hover { transform: translateY(-2px); background: #1b1b1e; box-shadow: var(--shadow-soft); }
   .tile .ico {
@@ -171,7 +165,7 @@
   .top a {
     display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 14px 0 8px; border-radius: 999px;
     background: var(--surface); box-shadow: var(--shadow-card); color: var(--muted); text-decoration: none; font-size: 13.5px;
-    transition: background .18s, color .18s; animation: rise .5s var(--ease-out) .34s both;
+    transition: background .18s, color .18s;
   }
   .top a:hover { background: var(--raised); color: var(--ink); }
   .top .ico { width: 22px; height: 22px; border-radius: 7px; display: grid; place-items: center; overflow: hidden;
@@ -184,7 +178,6 @@
   .empty {
     width: 100%; padding: 24px; border-radius: 20px; text-align: center; color: var(--faint); font-size: 14px;
     border: 1px dashed var(--control);
-    animation: rise .5s var(--ease-out) .3s both;
   }
   kbd {
     font: 500 11.5px var(--mono); padding: 2px 7px; border-radius: 6px; margin: 0 2px;
@@ -193,12 +186,10 @@
 
   footer {
     padding: 28px; text-align: center; color: var(--faint); font-size: 12.5px;
-    animation: rise .6s var(--ease-out) .4s both;
   }
   footer a { color: var(--muted); text-decoration: none; transition: color .18s; }
   footer a:hover { color: var(--ink); }
 
-  @keyframes rise { from { opacity: 0; transform: translateY(8px); } }
 
   @media (max-width: 640px) {
     .stats .chip span { display: none; }
@@ -299,19 +290,10 @@
   document.getElementById('engineTag').textContent = (ENGINE === 'servo' ? '· engine Servo' : '· systémový engine') + ' · Štíty aktivní';
   const JMENO = '';   // sem si můžeš napsat jméno → „Dobré odpoledne, Ondřeji“
 
-  // ---- statistiky (číslo hezky „naběhne“)
+  // ---- statistiky
   const fmtTime = (s) => s < 60 ? s + ' s' : s < 3600 ? Math.round(s / 60) + ' min' : (s / 3600).toFixed(1).replace('.', ',') + ' h';
-  const countUp = (el, to, fmt) => {
-    const t0 = performance.now(), dur = 900;
-    const step = (t) => {
-      const p = Math.min(1, (t - t0) / dur), e = 1 - Math.pow(1 - p, 3);
-      el.textContent = fmt(Math.round(to * e));
-      if (p < 1) requestAnimationFrame(step);
-    };
-    requestAnimationFrame(step);
-  };
-    countUp(document.getElementById('total'), Math.max(TOTAL, 0), (n) => n.toLocaleString('cs-CZ'));
-  countUp(document.getElementById('saved'), Math.round(Math.max(TOTAL, 0) * 0.05), fmtTime);
+  document.getElementById('total').textContent = Math.max(TOTAL, 0).toLocaleString('cs-CZ');
+  document.getElementById('saved').textContent = fmtTime(Math.round(Math.max(TOTAL, 0) * 0.05));
 
   // ---- hodiny + pozdrav
   const tick = () => {
@@ -356,7 +338,6 @@
     a.className = 'tile';
     a.href = b.url;
     a.title = b.title + '\n' + b.url;
-    a.style.animationDelay = (0.28 + Math.min(i, 12) * 0.03) + 's';
 
     const ico = document.createElement('div');
     ico.className = 'ico';

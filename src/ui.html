@@ -349,9 +349,11 @@
   #progress::before {
     content: ""; position: absolute; top: 0; bottom: 0; width: 35%; left: -35%;
     background: var(--accent); border-radius: 2px;
-    animation: load 1.1s var(--ease) infinite;
   }
-  @keyframes load { to { left: 100%; } }
+  /* jen při načítání (jinak by lišta překreslovala každý snímek, i když proužek není vidět)
+     a přes transform, který nic nepřepočítává */
+  #progress.on::before { animation: load 1.1s var(--ease) infinite; }
+  @keyframes load { to { transform: translateX(386%); } }
 
   /* ================= záhlaví okna (bez systémového pruhu) ================= */
   #dragfill { flex: 1 1 auto; align-self: stretch; min-width: 28px; }
@@ -1013,6 +1015,7 @@
     b.title = m.kind === 'calc' ? 'Zkopírovat výsledek' : m.kind === 'bang' ? 'Hledat přímo na ' + m.d : m.kind === 'search' ? 'Znovu vyhledat: ' + m.q : 'Otevřít ' + (m.u || m.d);
     b.classList.add('on');
   };
+  let hinted = '';
   let tabHit = null;
   const showTabHit = (t) => {
     tabHit = t;
@@ -1056,6 +1059,8 @@
       }
     }
     if (m) compl = { m, text: urlEl.value };
+    // známá adresa → připojit se k ní dřív, než přijde Enter
+    if (m && m.u && m.u !== hinted) { hinted = m.u; send('hint', { url: m.u }); }
     showSugg(m);
     showTabHit(m && (m.kind === 'calc' || m.kind === 'bang') ? null : openTab(typed));
   });

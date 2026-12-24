@@ -589,6 +589,16 @@
         el('div', { class: 'main' }, el('div', {}, 'Připnuté karty'),
           el('div', { class: 'muted small' }, 'Otevřou se vždycky. Kartu připneš pravým tlačítkem na ni v liště.')))));
 
+    $app.append(el('div', { class: 'card' }, el('h2', {}, 'Rychlost'),
+      el('div', { class: 'opt' },
+        el('div', { class: 'main' }, el('div', {}, 'Připojovat se dopředu'),
+          el('div', { class: 'muted small' }, 'Ferrox se spojí se serverem už ve chvíli, kdy píšeš známou adresu nebo najedeš na odkaz, takže se stránka po kliknutí začne stahovat hned. Server tak ale může poznat, že jsi na odkaz najel. V anonymním okně a přes Tor je to vždy vypnuté.')),
+        sw(DATA.preconnect !== false, (on) => api('set_preconnect', { on }))),
+      el('div', { class: 'opt' },
+        el('div', { class: 'main' }, el('div', {}, 'Mezipaměť stránek'),
+          el('div', { class: 'muted small' }, 'Obrázky, styly a skripty z navštívených webů zůstávají na disku (nejvýš 400 MB), aby se příště nemusely stahovat znovu. Smazání tě nikde neodhlásí.')),
+        el('button', { class: 'btn', onclick: () => api('clear_cache') }, 'Smazat'))));
+
     $app.append(el('div', { class: 'card' }, el('h2', {}, 'Paměť'),
       el('div', { class: 'opt' },
         el('div', { class: 'main' }, el('div', {}, 'Uspávat nepoužívané karty'),

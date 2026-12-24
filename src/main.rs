@@ -62,7 +62,25 @@ use wry::{
 
 const UI_HTML: &str = include_str!("ui.html");
 const CONTENT_JS: &str = include_str!("content.js");
+/// Stahování odkazů dopředu (jen Chromium ve WebView2, viz soubor).
+#[cfg(windows)]
+const PREFETCH_JS: &str = include_str!("prefetch.js");
 const MENU_JS: &str = include_str!("menu.js");
+
+/// Jak dlouho po startu / použití připravené stránky systémového enginu vyrobit další.
+const SPARE_DELAY: Duration = Duration::from_millis(1200);
+/// Má připravená stránka smysl? Na Windows trvá vytvoření stránky WebView2 stovky ms a okno na ni
+/// čeká. WebKit (Linux, macOS) ji vyrobí hned a svůj proces spouští až s první adresou → jen by
+/// zabírala paměť. (V ladicím sestavení zapnutá všude, ať jde vyzkoušet i na Linuxu.)
+const SPARE: bool = cfg!(any(windows, debug_assertions));
+/// Číslo „karty“ připravené stránky, dokud ji žádná karta nepoužívá.
+const NO_TAB: u32 = u32::MAX;
+
+/// Jak dlouho nejvýš nechat na obrazovce předchozí stránku, než má nová co ukázat.
+const HOLD_MAX: Duration = Duration::from_millis(500);
+
+/// Totéž pro systémový engine (čeká se na odpověď serveru) a pro start Ferroxu.
+const HOLD_SYSTEM: Duration = Duration::from_millis(1200);
 
 /// Výška horní lišty (karty + adresní řádek) v logických pixelech.
 const UI_HEIGHT: f64 = 90.0;
@@ -83,7 +101,7 @@ pub enum UserEvent {
     /// stránka chce otevřít nové okno (target=_blank, window.open)
     OpenTab(String),
     /// na pozadí se stáhly nové filtrační seznamy
-    FiltersDownloaded,
+    FiltersDownloaded(NewEngine),
     /// Linux/macOS: hotová content-blocker pravidla (JSON) ke zkompilování ve WebKitu
     #[cfg_attr(windows, allow(dead_code))]
     ContentRules(String),
@@ -112,6 +130,19 @@ pub enum UserEvent {
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     Audio(u32, bool),
 }
+
+/// Nově postavený blokovací engine (staví se na vedlejším vlákně, trvá i sekundu).
+pub struct NewEngine(adblock::Engine);
+
+impl std::fmt::Debug for NewEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NewEngine")
+    }
+}
+
+/// Číslo karty, které patří stránce v systémovém enginu. Připravená stránka ho dostane, až když
+/// ji nějaká karta začne používat – proto se dá změnit.
+type Slot = Rc<std::cell::Cell<u32>>;
 
 // ---------------------------------------------------------------- karty
 
@@ -145,6 +176,11 @@ struct Tab {
     restore_scroll: bool,
     /// přiblížení stránky (1.0 = 100 %)
     zoom: f64,
+    /// Servo: dokument už má tělo (je co kreslit) / karta už byla někdy vidět
+    parsed: bool,
+    shown: bool,
+    /// Servo: na cestě je nová stránka → hlídat, aby se místo staré neukázala prázdná plocha
+    navigating: bool,
 }
 
 impl Tab {
@@ -167,6 +203,9 @@ impl Tab {
             scroll_y: 0.0,
             restore_scroll: false,
             zoom: 1.0,
+            parsed: false,
+            shown: false,
+            navigating: false,
         }
     }
 
@@ -181,6 +220,17 @@ impl Tab {
             View::Asleep(kind) => kind,
         }
     }
+}
+
+/// Nová stránka se připravuje: na obrazovce zatím zůstává to, co tam bylo (předchozí stránka),
+/// místo aby probliklo prázdné bílé okno. Pustí se, jakmile má co ukázat, nejpozději v `until`.
+struct Hold {
+    tab: u32,
+    until: Instant,
+    /// přišel nový snímek (událost od Serva)
+    frame: bool,
+    /// systémový engine: až se stránka ukáže, dostane klávesnici
+    focus: bool,
 }
 
 struct Browser {
@@ -204,6 +254,11 @@ struct Browser {
     mods: ModifiersState,
     content_focused: bool,
     needs_paint: bool,
+    hold: Option<Hold>,
+    /// je plocha Serva vidět
+    surface_shown: bool,
+    /// kolikrát za sebou se obsah stránky nepodařilo rozpoznat (viz `paint`)
+    blind: u8,
     pointer_queue: Rc<RefCell<Vec<Pointer>>>,
     pending: HashMap<u64, (u32, PendingControl)>,
     next_token: u64,
@@ -251,6 +306,15 @@ struct Browser {
     tor_status: tor::Status,
     /// karty otevřené na pozadí: (ze které karty, naposledy otevřená) – kam zařadit další
     bg_after: Option<(u32, u32)>,
+    /// lišta čeká na překreslení / co se do ní naposledy poslalo
+    state_dirty: std::cell::Cell<bool>,
+    state_sent: RefCell<String>,
+    /// připravená prázdná stránka systémového enginu: (číslo karty, na kterou reaguje, stránka)
+    spare: Option<(Slot, WebView)>,
+    /// kdy ji (znovu) připravit
+    spare_at: Option<Instant>,
+    /// kdy uživatel naposledy něco dělal (myš, klávesnice)
+    last_input: Instant,
     /// další okno (karta vytažená z lišty, Ctrl+N): neukládá otevřené karty, ty patří hlavnímu
     secondary: bool,
     /// lišta záložek je zapnutá (Ctrl+Shift+B)
@@ -410,7 +474,74 @@ impl Browser {
 
     // ------------------------------------------------------------ vytvoření webview
 
+    /// Stránka v systémovém enginu pro kartu `id`. Když je jedna připravená, použije se ta
+    /// (vytvoření nové trvá i stovky ms), jinak se vyrobí.
     fn make_system_view(&mut self, id: u32, url: &str) -> Option<WebView> {
+        // další připravit, až bude po načítání klid
+        self.spare_at = Some(Instant::now() + SPARE_DELAY);
+        if let Some((slot, webview)) = self.spare.take() {
+            slot.set(id);
+            let _ = webview.set_bounds(self.content_bounds());
+            #[cfg(windows)]
+            {
+                use wry::WebViewExtWindows;
+                let _ = webview.set_theme(self.system_theme());
+            }
+            #[cfg(not(windows))]
+            {
+                let wanted = !self.shields.disabled_hosts.borrow().contains(&host_of(url));
+                self.blocker.register(id, &webview, wanted);
+            }
+            if webview.load_url(url).is_ok() {
+                return Some(webview);
+            }
+            #[cfg(not(windows))]
+            self.blocker.unregister(id);
+        }
+        let slot: Slot = Rc::new(std::cell::Cell::new(id));
+        let webview = self.build_system_view(&slot, Some(url))?;
+        #[cfg(not(windows))]
+        {
+            let wanted = !self.shields.disabled_hosts.borrow().contains(&host_of(url));
+            self.blocker.register(id, &webview, wanted);
+        }
+        Some(webview)
+    }
+
+    /// Připraví prázdnou stránku systémového enginu do zásoby – jen když se zrovna nic neděje.
+    /// Otevření YouTube, vyhledávání apod. pak začne načítat hned.
+    fn prepare_spare(&mut self) {
+        if self.spare_at.is_none_or(|at| Instant::now() < at) {
+            return;
+        }
+        if !SPARE || self.spare.is_some() || self.tor_port.is_some() {
+            self.spare_at = None;
+            return;
+        }
+        // výroba na chvíli zdrží okno → ne během načítání, psaní ani posouvání stránky
+        let busy = self.minimized
+            || self.last_input.elapsed() < SPARE_DELAY
+            || self.active_tab().is_some_and(|t| t.loading);
+        if busy {
+            self.spare_at = Some(Instant::now() + SPARE_DELAY);
+            return;
+        }
+        self.spare_at = None;
+        let slot: Slot = Rc::new(std::cell::Cell::new(NO_TAB));
+        if let Some(webview) = self.build_system_view(&slot, None) {
+            #[cfg(windows)]
+            {
+                use wry::{MemoryUsageLevel, WebViewExtWindows};
+                let _ = webview.set_memory_usage_level(MemoryUsageLevel::Low);
+            }
+            self.spare = Some((slot, webview));
+            startup_mark("připravená stránka systémového enginu");
+        }
+    }
+
+    /// Vyrobí stránku v systémovém enginu. Bez adresy zůstane prázdná (do zásoby).
+    fn build_system_view(&mut self, slot: &Slot, url: Option<&str>) -> Option<WebView> {
+        let (s_ipc, s_load, s_title) = (slot.clone(), slot.clone(), slot.clone());
         let proxy = self.proxy.clone();
         let p_ipc = proxy.clone();
         let p_load = proxy.clone();
@@ -430,6 +561,9 @@ impl Browser {
         let builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
             .with_bounds(bounds)
             .with_visible(false)
+            // klávesnici si nebere sama (karta na pozadí a stránka v zásobě by ji sebraly adresnímu
+            // řádku) – dostane ji v `switch_tab` / `switch_engine`
+            .with_focused(false)
             .with_devtools(true)
             // bez `with_clipboard(true)` – jinak by každá stránka mohla bez ptaní číst schránku
             // (např. heslo zkopírované z trezoru); Ctrl+C / Ctrl+V fungují i tak
@@ -441,14 +575,14 @@ impl Browser {
             .with_incognito(store::is_private() && !cfg!(target_os = "linux"))
             .with_initialization_script(CONTENT_JS)
             .with_ipc_handler(move |req: Request<String>| {
-                let _ = p_ipc.send_event(UserEvent::Content(id, req.into_body()));
+                let _ = p_ipc.send_event(UserEvent::Content(s_ipc.get(), req.into_body()));
             })
             .with_on_page_load_handler(move |ev, url| {
                 let started = matches!(ev, PageLoadEvent::Started);
-                let _ = p_load.send_event(UserEvent::PageLoad(id, started, url));
+                let _ = p_load.send_event(UserEvent::PageLoad(s_load.get(), started, url));
             })
             .with_document_title_changed_handler(move |title| {
-                let _ = p_title.send_event(UserEvent::Title(id, title));
+                let _ = p_title.send_event(UserEvent::Title(s_title.get(), title));
             })
             .with_new_window_req_handler(move |url, features| {
                 // Windows: vyskakovací okna s rozměry (přihlášení přes Google, Microsoft, Apple…)
@@ -499,6 +633,12 @@ impl Browser {
                 .body(Cow::Owned(html.into_bytes()))
                 .unwrap()
         };
+        #[cfg(windows)]
+        let builder = if lock(&self.store).settings.preconnect && !store::is_private() {
+            builder.with_initialization_script_for_main_only(PREFETCH_JS, true)
+        } else {
+            builder
+        };
         // Linux: protokol patří společnému kontextu, ne kartě – podruhé by se karta nevytvořila
         #[cfg(target_os = "linux")]
         let registered = protocol_registered;
@@ -517,9 +657,10 @@ impl Browser {
         let builder = {
             let blocker = self.blocker.clone();
             let shields = self.shields.clone();
+            let slot = slot.clone();
             builder.with_navigation_handler(move |url| {
                 let host = host_of(&url);
-                blocker.set_wanted(id, !shields.disabled_hosts.borrow().contains(&host));
+                blocker.set_wanted(slot.get(), !shields.disabled_hosts.borrow().contains(&host));
                 true
             })
         };
@@ -527,7 +668,10 @@ impl Browser {
         // okno přes Tor: veškerý provoz karty jde přes místní SOCKS5 proxy s Torem (tor.rs).
         // macOS nastavuje proxy až na hotové kartě (viz níže), proto tam adresu načte až potom.
         let defer_url = cfg!(target_os = "macos") && tor_port.is_some();
-        let builder = if defer_url { builder } else { builder.with_url(url) };
+        let builder = match url {
+            Some(url) if !defer_url => builder.with_url(url),
+            _ => builder,
+        };
         #[cfg(windows)]
         let builder = match tor_port {
             Some(port) => {
@@ -569,7 +713,9 @@ impl Browser {
                 eprintln!("[tor] proxy pro kartu se nepodařilo nastavit");
                 return None;
             }
-            let _ = webview.load_url(url);
+            if let Some(url) = url {
+                let _ = webview.load_url(url);
+            }
         }
 
         // tmavý / světlý vzhled webů podle Nastavení (stejně jako v Servu)
@@ -579,20 +725,20 @@ impl Browser {
             let _ = webview.set_theme(self.system_theme());
         }
         #[cfg(windows)]
-        if let Err(e) = win_block::install(&webview, self.shields.clone(), id) {
+        if let Err(e) = win_block::install(&webview, self.shields.clone(), slot.clone()) {
             eprintln!("[štíty] nepodařilo se zapnout blokování: {e}");
         }
         #[cfg(windows)]
         {
-            let p = self.proxy.clone();
+            let (p, slot_audio, slot_full) = (self.proxy.clone(), slot.clone(), slot.clone());
             if let Err(e) = win_block::on_audio(&webview, move |on| {
-                let _ = p.send_event(UserEvent::Audio(id, on));
+                let _ = p.send_event(UserEvent::Audio(slot_audio.get(), on));
             }) {
                 eprintln!("[zvuk] ikona zvuku nepůjde: {e}");
             }
             let p = self.proxy.clone();
             if let Err(e) = win_block::on_fullscreen(&webview, move |on| {
-                let _ = p.send_event(UserEvent::HtmlFullscreen(id, on));
+                let _ = p.send_event(UserEvent::HtmlFullscreen(slot_full.get(), on));
             }) {
                 eprintln!("[video] celá obrazovka nepůjde: {e}");
             }
@@ -604,25 +750,20 @@ impl Browser {
             use webkit2gtk::WebViewExt;
             use wry::WebViewExtUnix;
             let wk = webview.webview();
-            let p = self.proxy.clone();
+            let (p, s) = (self.proxy.clone(), slot.clone());
             wk.connect_enter_fullscreen(move |_| {
-                let _ = p.send_event(UserEvent::HtmlFullscreen(id, true));
+                let _ = p.send_event(UserEvent::HtmlFullscreen(s.get(), true));
                 true
             });
-            let p = self.proxy.clone();
+            let (p, s) = (self.proxy.clone(), slot.clone());
             wk.connect_leave_fullscreen(move |_| {
-                let _ = p.send_event(UserEvent::HtmlFullscreen(id, false));
+                let _ = p.send_event(UserEvent::HtmlFullscreen(s.get(), false));
                 true
             });
-            let p = self.proxy.clone();
+            let (p, s) = (self.proxy.clone(), slot.clone());
             wk.connect_is_playing_audio_notify(move |wk| {
-                let _ = p.send_event(UserEvent::Audio(id, wk.is_playing_audio()));
+                let _ = p.send_event(UserEvent::Audio(s.get(), wk.is_playing_audio()));
             });
-        }
-        #[cfg(not(windows))]
-        {
-            let wanted = !self.shields.disabled_hosts.borrow().contains(&host_of(url));
-            self.blocker.register(id, &webview, wanted);
         }
         Some(webview)
     }
@@ -712,6 +853,8 @@ impl Browser {
             tab.zoom = 1.0;
             tab.loading = true;
             tab.restore_scroll = tab.scroll_y > 0.0;
+            tab.shown = false;
+            tab.parsed = false;
             tab.active_until = Instant::now() + Duration::from_secs(20);
         }
         let muted = self.tab(id).is_some_and(|t| t.muted);
@@ -958,12 +1101,14 @@ impl Browser {
     /// Zobrazí aktivní kartu, ostatní schová.
     fn apply_visibility(&mut self) {
         let active = self.active;
+        // stránka, která ještě nic neukázala → počkat na její první obsah
+        let waiting = self.active_tab().is_some_and(|t| !t.shown && !t.asleep());
         let mut servo_active = false;
         for tab in &self.tabs {
             let visible = tab.id == active;
             match &tab.view {
                 View::System(wv) => {
-                    let _ = wv.set_visible(visible);
+                    let _ = wv.set_visible(visible && !waiting);
                     // karty na pozadí: WebView2 uvolní část paměti (cache, nepotřebné bloky)
                     #[cfg(windows)]
                     {
@@ -984,10 +1129,62 @@ impl Browser {
                 View::Asleep(_) => {}
             }
         }
-        if let Some(servo) = &self.servo {
-            servo.surface.set_visible(servo_active);
-        }
+        self.hold = waiting.then(|| Hold {
+            tab: active,
+            // (když není co nechat vidět, je tmavé okno lepší než bílé – počkat o něco déle)
+            until: Instant::now() + if servo_active && self.surface_shown { HOLD_MAX } else { HOLD_SYSTEM },
+            frame: false,
+            focus: false,
+        });
+        self.show_surface(if waiting && !servo_active {
+            // než začne chodit stránka v systémovém enginu, zůstane vidět poslední obrázek ze Serva
+            self.surface_shown
+        } else {
+            // (když byla plocha schovaná, je na ní něco starého → ukázat ji až s novým obsahem)
+            servo_active && (self.surface_shown || !waiting)
+        });
         self.needs_paint = true;
+    }
+
+    /// Stránka v systémovém enginu začala chodit (nebo to trvá moc dlouho) → ukázat ji.
+    fn reveal_system(&mut self) {
+        let Some(hold) = self.hold.take() else { return };
+        if let Some(tab) = self.tab_mut(hold.tab) {
+            tab.shown = true;
+        }
+        if hold.tab != self.active {
+            return;
+        }
+        self.apply_visibility();
+        if hold.focus {
+            if let Some(Tab { view: View::System(wv), .. }) = self.active_tab() {
+                let _ = wv.focus();
+            }
+        }
+    }
+
+    /// Klávesnice pro stránku v systémovém enginu – hned, nebo až se ukáže.
+    fn focus_system(&mut self) {
+        self.content_focused = false;
+        if let Some(Tab { view: View::System(wv), .. }) = self.active_tab() {
+            let _ = wv.focus();
+        }
+        if let Some(hold) = &mut self.hold {
+            hold.focus = true;
+        }
+    }
+
+    fn show_surface(&mut self, visible: bool) {
+        if let Some(servo) = &self.servo {
+            if self.surface_shown != visible {
+                servo.surface.set_visible(visible);
+                self.surface_shown = visible;
+                if visible {
+                    // velikost okna se mohla změnit, když byla plocha schovaná (celá obrazovka)
+                    self.relayout_at.insert(0, Instant::now() + Duration::from_millis(40));
+                }
+            }
+        }
     }
 
     fn switch_tab(&mut self, id: u32) {
@@ -1008,14 +1205,10 @@ impl Browser {
         self.wake_tab(id);
         self.dismiss_controls();
         self.apply_visibility();
-        if let Some(tab) = self.active_tab() {
-            match &tab.view {
-                View::System(wv) => {
-                    let _ = wv.focus();
-                }
-                View::Servo(_) => self.focus_content(),
-                View::Asleep(_) => {}
-            }
+        match self.active_tab().map(|t| t.kind()) {
+            Some(EngineKind::System) => self.focus_system(),
+            Some(EngineKind::Servo) => self.focus_content(),
+            None => {}
         }
         self.push_state();
     }
@@ -1039,11 +1232,17 @@ impl Browser {
         self.tabs[idx].url = url.to_string();
         self.tabs[idx].zoom = 1.0;
         self.tabs[idx].loading = true;
+        self.tabs[idx].shown = false;
+        self.tabs[idx].parsed = false;
         self.tabs[idx].can_back = false;
         self.tabs[idx].can_forward = false;
         self.pending.retain(|_, (tab, _)| *tab != id);
         if id == self.active {
             self.apply_visibility();
+            match kind {
+                EngineKind::System => self.focus_system(),
+                EngineKind::Servo => self.focus_content(),
+            }
         }
         self.push_state();
     }
@@ -1141,6 +1340,9 @@ impl Browser {
 
     fn focus_url_bar(&mut self) {
         self.content_focused = false;
+        if let Some(hold) = &mut self.hold {
+            hold.focus = false;
+        }
         let _ = self.ui.focus();
         let _ = self.ui.evaluate_script("window.rb && rb.focusUrl()");
     }
@@ -1163,7 +1365,16 @@ impl Browser {
 
     // ------------------------------------------------------------ stav lišty
 
+    /// Lištu je potřeba překreslit. (Jedno načtení stránky změní stav i dvacetkrát – pošle se
+    /// jednou na konci průchodu smyčkou, viz `render_state`.)
     fn push_state(&self) {
+        self.state_dirty.set(true);
+    }
+
+    fn render_state(&self) {
+        if !self.state_dirty.replace(false) {
+            return;
+        }
         let Some(tab) = self.active_tab() else {
             return;
         };
@@ -1229,7 +1440,12 @@ impl Browser {
                 "problem": self.tor_status.problem,
             })),
         });
-        let _ = self.ui.evaluate_script(&format!("window.rb && rb.render({state})"));
+        let script = format!("window.rb && rb.render({state})");
+        if *self.state_sent.borrow() == script {
+            return;
+        }
+        let _ = self.ui.evaluate_script(&script);
+        *self.state_sent.borrow_mut() = script;
         let suffix = if self.tor_port.is_some() {
             "Ferrox (Tor)"
         } else if store::is_private() {
@@ -1674,7 +1890,12 @@ impl Browser {
                 self.select_tab_number((c.as_bytes()[3] - b'0') as usize)
             }
             "focusurl" => self.focus_url_bar(),
-            "uifocus" => self.content_focused = false,
+            "uifocus" => {
+                self.content_focused = false;
+                if let Some(hold) = &mut self.hold {
+                    hold.focus = false;
+                }
+            }
             "back" => {
                 if let Some(t) = self.active_tab() {
                     match &t.view {
@@ -2043,6 +2264,7 @@ impl Browser {
         if listening {
             instance::close();
         }
+        store::flush();
         match updater::install(&path) {
             Ok(()) => {
                 eprintln!("[aktualizace] instaluji verzi {version}");
@@ -2233,9 +2455,15 @@ impl Browser {
                 }
             }
             "clear_history" => {
-                let mut d = lock(&self.store);
-                d.history.clear();
-                d.save_history();
+                {
+                    let mut d = lock(&self.store);
+                    d.history.clear();
+                    d.save_history();
+                }
+                // i mezipaměť na disku prozrazuje navštívené weby
+                if let Some(servo) = &self.servo {
+                    servo.clear_cache();
+                }
             }
             "delete_history" => {
                 let (url, time) = (s("url"), msg["time"].as_u64().unwrap_or(0));
@@ -2288,7 +2516,7 @@ impl Browser {
                 let p = self.proxy.clone();
                 std::thread::spawn(move || {
                     if shields::download_lists() > 0 {
-                        let _ = p.send_event(UserEvent::FiltersDownloaded);
+                        let _ = p.send_event(UserEvent::FiltersDownloaded(NewEngine(shields::rebuild_engine())));
                     }
                 });
                 self.toast("Aktualizuji filtrační seznamy…");
@@ -2307,9 +2535,10 @@ impl Browser {
                 lock(&self.store).settings.cookie_banners = on;
                 self.save_settings();
                 shields::set_cookie_banners(on);
-                *self.shields.engine.borrow_mut() = Some(shields::rebuild_engine());
-                #[cfg(not(windows))]
-                spawn_content_rules(self.proxy.clone());
+                let p = self.proxy.clone();
+                std::thread::spawn(move || {
+                    let _ = p.send_event(UserEvent::FiltersDownloaded(NewEngine(shields::rebuild_engine())));
+                });
                 self.toast(if on { "Lišty se souhlasem s cookies se budou skrývat (po obnovení stránky)" } else { "Lišty s cookies se už skrývat nebudou" });
             }
             "set_web_theme" => {
@@ -2343,6 +2572,16 @@ impl Browser {
             "set_sleep" => {
                 lock(&self.store).settings.sleep_minutes = msg["minutes"].as_u64().unwrap_or(60).min(24 * 60) as u32;
                 self.save_settings();
+            }
+            "set_preconnect" => {
+                lock(&self.store).settings.preconnect = msg["on"].as_bool().unwrap_or(true);
+                self.save_settings();
+            }
+            "clear_cache" => {
+                if let Some(servo) = &self.servo {
+                    servo.clear_cache();
+                }
+                self.toast("Mezipaměť stránek je smazaná");
             }
             "set_restore_tabs" => {
                 lock(&self.store).settings.restore_tabs = msg["on"].as_bool().unwrap_or(false);
@@ -2456,7 +2695,7 @@ impl Browser {
     /// Zpracuje události od Serva.
     fn servo_events(&mut self) -> bool {
         let Some(servo) = &self.servo else { return true };
-        servo.servo.spin_event_loop();
+        servo.spin();
         let events: Vec<SEvent> = std::mem::take(&mut *servo.queue.borrow_mut());
         for ev in events {
             if !self.servo_event(ev) {
@@ -2468,7 +2707,17 @@ impl Browser {
 
     fn servo_event(&mut self, ev: SEvent) -> bool {
         match ev {
-            SEvent::Frame => self.needs_paint = true,
+            SEvent::Frame => {
+                self.needs_paint = true;
+                if let Some(hold) = &mut self.hold {
+                    hold.frame = true;
+                }
+            }
+            SEvent::Navigating(id) => {
+                if let Some(tab) = self.tab_mut(id) {
+                    tab.navigating = true;
+                }
+            }
             SEvent::Url(id, url) => {
                 self.shields.tab_host.borrow_mut().insert(id, host_of(&url));
                 if let Some(tab) = self.tab_mut(id) {
@@ -2497,7 +2746,19 @@ impl Browser {
                 self.idle_polls = 0;
                 let started = matches!(status, servo::LoadStatus::Started);
                 let done = matches!(status, servo::LoadStatus::Complete | servo::LoadStatus::Stopped);
+                if started && id == self.active && self.surface_shown && self.hold.is_none() {
+                    self.hold = Some(Hold { tab: id, until: Instant::now() + HOLD_MAX, frame: false, focus: false });
+                } else if !started && self.tab(id).is_some_and(|t| !t.parsed) {
+                    // snímky z doby před načtením těla jsou ještě prázdné
+                    if let Some(hold) = self.hold.as_mut().filter(|h| h.tab == id) {
+                        hold.frame = false;
+                    }
+                }
                 if let Some(tab) = self.tab_mut(id) {
+                    tab.parsed = !started;
+                    if done {
+                        tab.navigating = false;
+                    }
                     if started {
                         tab.loading = true;
                         tab.active_until = Instant::now() + Duration::from_secs(20);
@@ -2516,6 +2777,7 @@ impl Browser {
                     self.page_changed(id);
                 }
                 if matches!(status, servo::LoadStatus::Complete) {
+                    startup_mark(&format!("stránka načtená (karta {id})"));
                     self.record_history(id);
                     self.restore_scroll(id);
                 }
@@ -2777,6 +3039,7 @@ impl Browser {
     /// Uživatel nebo stránka něco dělá → zase se ptát často.
     fn wake_polling(&mut self) {
         self.idle_polls = 0;
+        self.last_input = Instant::now();
     }
 
     fn poll_servo(&mut self) {
@@ -2836,6 +3099,12 @@ impl Browser {
         if let Some(r) = self.relayout_at.first() {
             poll = Some(poll.map_or(*r, |p| p.min(*r)));
         }
+        if let Some(hold) = &self.hold {
+            poll = Some(poll.map_or(hold.until, |p| p.min(hold.until)));
+        }
+        if let Some(at) = self.spare_at {
+            poll = Some(poll.map_or(at, |p| p.min(at)));
+        }
         // uspávání: stačí se podívat jednou za minutu, a jen když je co uspat
         if self.tabs.iter().any(|t| t.id != self.active && !t.asleep() && t.pinned.is_none()) {
             let next = self.sleep_check + Duration::from_secs(60);
@@ -2851,12 +3120,60 @@ impl Browser {
 
     fn paint(&mut self) {
         // minimalizované okno nekreslit (needs_paint zůstane → vykreslí se po obnovení)
-        if !self.needs_paint || self.minimized {
+        if self.minimized {
+            return;
+        }
+        let late = self.hold.as_ref().is_some_and(|h| h.tab != self.active || Instant::now() >= h.until);
+        if !self.needs_paint && !late {
             return;
         }
         self.needs_paint = false;
-        if let (Some(servo), Some(Tab { view: View::Servo(wv), .. })) = (&self.servo, self.active_tab()) {
-            servo.paint(wv);
+        let (Some(servo), Some(Tab { view: View::Servo(wv), parsed, navigating, .. })) = (&self.servo, self.active_tab()) else {
+            return;
+        };
+        // (u schované plochy obsah číst nejde → stačí snímek po načtení těla stránky)
+        let check = self.surface_shown && self.blind < 2;
+        let (shown, blind) = match &self.hold {
+            Some(hold) if !late => {
+                let ready = *parsed && hold.frame;
+                (servo.paint_if(wv, |servo| ready && (!check || servo.has_content())), if check { 0 } else { self.blind })
+            }
+            // čas vypršel, i když snímek přišel: stránka je opravdu prázdná, nebo ovladač grafiky
+            // neumí obsah přečíst – podruhé za sebou už se na čtení nespoléhat
+            Some(hold) => {
+                servo.paint(wv);
+                (true, if check && *parsed && hold.frame { self.blind + 1 } else { self.blind })
+            }
+            // Servo vymění stránku za prázdnou plochu někdy dřív, než o tom dá vědět
+            None if *navigating && check => (servo.paint_if(wv, ServoEngine::has_content), self.blind),
+            None => {
+                servo.paint(wv);
+                (true, self.blind)
+            }
+        };
+        if !shown {
+            if self.hold.is_none() {
+                self.hold = Some(Hold { tab: self.active, until: Instant::now() + HOLD_MAX, frame: false, focus: false });
+            }
+            return;
+        }
+        self.blind = blind;
+        let held = self.hold.take().is_some();
+        if held {
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| startup_mark("první obsah stránky"));
+        }
+        if !self.surface_shown {
+            // plocha se právě objevila → překreslit ještě jednou, až ji systém opravdu zobrazí
+            self.show_surface(true);
+            self.needs_paint = true;
+        }
+        let active = self.active;
+        if let Some(tab) = self.tab_mut(active) {
+            tab.shown = true;
+            if held {
+                tab.navigating = false;
+            }
         }
     }
 
@@ -3073,12 +3390,15 @@ impl Browser {
     fn handle(&mut self, event: UserEvent) -> bool {
         match event {
             UserEvent::Ui(body) => {
+                self.last_input = Instant::now();
                 let Ok(msg) = serde_json::from_str::<Value>(&body) else {
                     return true;
                 };
                 let cmd = msg["cmd"].as_str().unwrap_or("");
                 match cmd {
                     "ready" => {
+                        startup_mark("lišta je připravená");
+                        self.state_sent.borrow_mut().clear();
                         self.push_state();
                         self.push_bookmarks();
                     }
@@ -3136,7 +3456,14 @@ impl Browser {
                         self.answer_ask(id, action);
                     }
                     "update" => return self.apply_update(),
-                    "suggest_data" => self.send_suggestions(),
+                    // klik do adresního řádku: nejspíš se bude hledat nebo psát známá adresa
+                    "suggest_data" => {
+                        self.send_suggestions();
+                        let search = lock(&self.store).search_url();
+                        warm_up(&self.store, search);
+                    }
+                    // rozepsaná adresa odpovídá známému webu
+                    "hint" => warm_up(&self.store, msg["url"].as_str().unwrap_or("")),
                     // výsledek výpočtu z adresního řádku
                     "copy_result" => {
                         let text = msg["text"].as_str().unwrap_or("").chars().take(64).collect::<String>();
@@ -3217,6 +3544,12 @@ impl Browser {
                         tab.title = url;
                     }
                 }
+                if let Some(tab) = self.tab_mut(id) {
+                    tab.shown = true;
+                }
+                if self.hold.as_ref().is_some_and(|h| h.tab == id) {
+                    self.reveal_system();
+                }
                 // Started = nový dokument je už potvrzený (commit) → číslo hned, při dokončení znovu
                 if started {
                     self.rotate_login_nonce(id);
@@ -3258,8 +3591,8 @@ impl Browser {
                 self.push_state();
             }
 
-            UserEvent::FiltersDownloaded => {
-                *self.shields.engine.borrow_mut() = Some(shields::rebuild_engine());
+            UserEvent::FiltersDownloaded(engine) => {
+                self.shields.set_engine(engine.0);
                 eprintln!("[štíty] seznamy aktualizovány");
                 #[cfg(not(windows))]
                 spawn_content_rules(self.proxy.clone());
@@ -3284,7 +3617,8 @@ impl Browser {
                 self.blocker.compile(_json);
             }
 
-            UserEvent::ServoWake => return self.servo_events(),
+            // (zprávy Serva zpracuje konec smyčky; macOS ji při tažení okraje okna pozastaví)
+            UserEvent::ServoWake => return !cfg!(target_os = "macos") || self.servo_events(),
             UserEvent::HtmlFullscreen(id, on) => self.page_fullscreen(id, on),
 
             UserEvent::SysDownloadStarted(url, path) => {
@@ -3380,6 +3714,34 @@ impl Browser {
 
 // ---------------------------------------------------------------- pomocné funkce
 
+/// Připojí se k serveru dané adresy dopředu (DNS + TCP + šifrování), ať se stránka po Enteru nebo
+/// kliknutí začne stahovat hned. Nic se neposílá. V anonymním okně a přes Tor nikdy.
+pub fn warm_up(store: &Store, url: &str) {
+    if store::is_private() || !(url.starts_with("https://") || url.starts_with("http://")) || is_internal(url) {
+        return;
+    }
+    let kind = {
+        let d = lock(store);
+        if !d.settings.preconnect {
+            return;
+        }
+        engine_for(&d, url)
+    };
+    match kind {
+        EngineKind::Servo => net::connector::preconnect(url),
+        // systémový engine má vlastní spojení – pomůže aspoň adresa serveru v mezipaměti systému
+        EngineKind::System => net::connector::warm_dns(url),
+    }
+}
+
+/// Měření startu: `FERROX_TIMING=1` vypíše, kolik ms od spuštění co trvalo.
+pub fn startup_mark(what: &str) {
+    static START: std::sync::OnceLock<Option<Instant>> = std::sync::OnceLock::new();
+    if let Some(start) = START.get_or_init(|| std::env::var_os("FERROX_TIMING").map(|_| Instant::now())) {
+        eprintln!("[start] {:>5} ms  {what}", start.elapsed().as_millis());
+    }
+}
+
 fn page_title(page: &str) -> &'static str {
     match page {
         "historie" => "Historie",
@@ -3404,6 +3766,8 @@ fn spawn_window(mode: &str, url: Option<&str>) -> std::io::Result<()> {
         .map(PathBuf::from)
         .filter(|p| p.is_file())
         .map_or_else(std::env::current_exe, Ok)?;
+    // nové okno si čte stejný profil → musí být celý na disku
+    store::flush();
     let mut cmd = std::process::Command::new(exe);
     cmd.arg(mode);
     if let Some(url) = url {
@@ -4047,6 +4411,7 @@ fn main() -> wry::Result<()> {
         // SAFETY: ještě neběží žádná další vlákna
         unsafe { std::env::set_var("GDK_BACKEND", "x11") };
     }
+    startup_mark("spuštěno");
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     // anonymní okno: `ferrox --private` (Ctrl+Shift+N)
@@ -4065,6 +4430,7 @@ fn main() -> wry::Result<()> {
     let secondary = std::env::args().skip(1).any(|a| a == "--window");
 
     let data = store::load();
+    startup_mark("profil načtený");
     let start = start_url(data.search_url());
     // Ferrox už běží → odkaz převezme jeho okno (macOS tohle řeší systém)
     if !private && !secondary && !cfg!(target_os = "macos") && instance::hand_over(start.as_deref()) {
@@ -4121,6 +4487,7 @@ fn main() -> wry::Result<()> {
     #[cfg(target_os = "linux")]
     let builder = builder.with_decorations(false);
     let window = builder.build(&event_loop).expect("nepodařilo se vytvořit okno");
+    startup_mark("okno");
 
     if !private && !secondary && !cfg!(target_os = "macos") {
         listen_external(&proxy);
@@ -4132,7 +4499,7 @@ fn main() -> wry::Result<()> {
     let shields = Rc::new(Shields::new(disabled, total_blocked.clone()));
     *shields.domains.borrow_mut() = data.settings.blocked_domains.clone();
     shields::set_cookie_banners(data.settings.cookie_banners);
-    *shields.engine.borrow_mut() = Some(shields::load_engine());
+    shields.load_in_background();
     let store: Store = Arc::new(Mutex::new(data));
 
     // --- automatické aktualizace: kontrola chvíli po startu a pak každých 6 hodin
@@ -4161,11 +4528,12 @@ fn main() -> wry::Result<()> {
         let p = proxy.clone();
         std::thread::spawn(move || {
             if shields::download_lists() > 0 {
-                let _ = p.send_event(UserEvent::FiltersDownloaded);
+                let _ = p.send_event(UserEvent::FiltersDownloaded(NewEngine(shields::rebuild_engine())));
             }
         });
     }
 
+    startup_mark("štíty");
     // --- horní lišta
     let scale = window.scale_factor();
     let size = window.inner_size().to_logical::<f64>(scale);
@@ -4260,15 +4628,26 @@ fn main() -> wry::Result<()> {
         });
         mods
     };
-    #[cfg(target_os = "linux")]
+    // Pořadí lišty a Serva podle systému, ať se jejich start překrývá:
+    // * Linux, macOS: WebKit rozjíždí svůj proces na pozadí → lišta první, Servo se staví mezitím
+    // * Windows: vytvoření lišty čeká na proces WebView2 (stovky ms) → až po Servu, které se zatím
+    //   rozjíždí na svých vláknech
+    #[cfg(not(windows))]
     let ui = {
-        use wry::WebViewBuilderExtUnix;
-        ui.build_gtk(&fixed)?
+        #[cfg(target_os = "linux")]
+        let ui = {
+            use wry::WebViewBuilderExtUnix;
+            ui.build_gtk(&fixed)?
+        };
+        #[cfg(target_os = "macos")]
+        let ui = {
+            let ui = ui.build_as_child(&window)?;
+            mac_autoresize(&ui, false);
+            ui
+        };
+        startup_mark("lišta vytvořená");
+        ui
     };
-    #[cfg(not(target_os = "linux"))]
-    let ui = ui.build_as_child(&window)?;
-    #[cfg(target_os = "macos")]
-    mac_autoresize(&ui, false);
 
     // --- vlastní engine Servo
     let content = LRect { x: 0.0, y: UI_HEIGHT, w: size.width, h: (size.height - UI_HEIGHT).max(1.0) };
@@ -4288,12 +4667,20 @@ fn main() -> wry::Result<()> {
         ServoEngine::new(s, content_px, scale, proxy.clone(), shields.clone(), store.clone(), CONTENT_JS)
     });
     if let Some(servo) = &servo {
+        startup_mark("skript stránek");
         servo.surface.set_visible(false);
         lock(&store).servo_available = true;
         eprintln!("[servo] engine Servo běží");
     } else {
         eprintln!("[servo] Servo není k dispozici – vše poběží v systémovém enginu");
     }
+    startup_mark("Servo");
+    #[cfg(windows)]
+    let ui = {
+        let ui = ui.build_as_child(&window)?;
+        startup_mark("lišta vytvořená");
+        ui
+    };
 
     #[cfg(not(windows))]
     let blocker = {
@@ -4334,6 +4721,9 @@ fn main() -> wry::Result<()> {
         mods: ModifiersState::empty(),
         content_focused: false,
         needs_paint: false,
+        hold: None,
+        surface_shown: false,
+        blind: 0,
         pointer_queue,
         pending: HashMap::new(),
         login_nonce: HashMap::new(),
@@ -4360,6 +4750,11 @@ fn main() -> wry::Result<()> {
         tor_port,
         tor_status: tor::Status::default(),
         bg_after: None,
+        state_dirty: std::cell::Cell::new(false),
+        state_sent: RefCell::new(String::new()),
+        spare: None,
+        spare_at: None,
+        last_input: Instant::now(),
         secondary,
         bookmarks_bar,
         sleep_check: Instant::now(),
@@ -4384,6 +4779,7 @@ fn main() -> wry::Result<()> {
         _menu: mac_menu(),
     };
 
+    startup_mark("prohlížeč");
     browser.update_frame_interval();
 
     // první rozvržení (okraj okna bez rámu, plocha Serva)
@@ -4417,6 +4813,8 @@ fn main() -> wry::Result<()> {
     } else {
         browser.pending_start = Some(start);
     }
+    browser.spare_at = Some(Instant::now() + SPARE_DELAY);
+    startup_mark("první karta");
 
     event_loop.run(move |event, _target, control_flow| {
         let mut keep = true;
@@ -4556,6 +4954,12 @@ fn main() -> wry::Result<()> {
                 if browser.shields.dirty.replace(false) {
                     browser.push_state();
                 }
+                let late = browser.hold.as_ref().is_some_and(|h| Instant::now() >= h.until);
+                if late && browser.active_tab().is_some_and(|t| t.kind() == EngineKind::System) {
+                    browser.reveal_system();
+                }
+                browser.render_state();
+                browser.prepare_spare();
             }
             _ => {}
         }
@@ -4565,6 +4969,7 @@ fn main() -> wry::Result<()> {
             }
             browser.sync_data();
             browser.save_settings();
+            store::flush();
             if store::is_private() {
                 // zavřít stránky (uvolní složku) a smazat data anonymního okna
                 browser.tabs.clear();

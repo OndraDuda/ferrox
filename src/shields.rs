@@ -267,7 +267,10 @@ pub fn build_content_rules(lists: &[String]) -> Option<String> {
 
 /// Sdílený stav štítů (žije na hlavním vlákně, proto Rc/RefCell).
 pub struct Shields {
-    pub engine: RefCell<Option<Engine>>,
+    engine: RefCell<Option<Engine>>,
+    /// Engine, který se ještě načítá na vedlejším vlákně (při startu). Počká se na něj, až když je
+    /// opravdu potřeba – u první webové stránky, ne u nové karty.
+    loading: RefCell<Option<std::thread::JoinHandle<Engine>>>,
     /// Weby, kde má uživatel štíty vypnuté.
     pub disabled_hosts: RefCell<HashSet<String>>,
     /// Počet zablokovaných požadavků na kartě (od posledního načtení stránky).
@@ -290,6 +293,7 @@ impl Shields {
     pub fn new(disabled_hosts: HashSet<String>, total_blocked: Arc<AtomicU64>) -> Self {
         Self {
             engine: RefCell::new(None),
+            loading: RefCell::new(None),
             disabled_hosts: RefCell::new(disabled_hosts),
             blocked_per_tab: RefCell::new(HashMap::new()),
             total_blocked,
@@ -299,6 +303,29 @@ impl Shields {
             domains: RefCell::new(HashMap::new()),
             dirty: Cell::new(false),
         }
+    }
+
+    /// Začne načítat engine na pozadí.
+    pub fn load_in_background(&self) {
+        match std::thread::Builder::new().name("stity".into()).spawn(load_engine) {
+            Ok(thread) => *self.loading.borrow_mut() = Some(thread),
+            Err(_) => self.set_engine(load_engine()),
+        }
+    }
+
+    pub fn set_engine(&self, engine: Engine) {
+        *self.loading.borrow_mut() = None;
+        *self.engine.borrow_mut() = Some(engine);
+    }
+
+    fn engine(&self) -> std::cell::Ref<'_, Option<Engine>> {
+        let loading = self.loading.borrow_mut().take();
+        if let Some(thread) = loading {
+            // (kdyby vlákno spadlo, postavit engine tady – bez blokování se jet nesmí)
+            let engine = thread.join().unwrap_or_else(|_| rebuild_engine());
+            *self.engine.borrow_mut() = Some(engine);
+        }
+        self.engine.borrow()
     }
 
     pub fn is_enabled_for_tab(&self, tab_id: u32) -> bool {
@@ -313,7 +340,7 @@ impl Shields {
         if !url.starts_with("http") || !self.is_enabled_for_tab(tab_id) {
             return false;
         }
-        let engine = self.engine.borrow();
+        let engine = self.engine();
         let Some(engine) = engine.as_ref() else {
             return false;
         };
@@ -340,7 +367,7 @@ impl Shields {
         if !url.starts_with("http") || !self.is_enabled_for_tab(tab_id) {
             return None;
         }
-        let engine = self.engine.borrow();
+        let engine = self.engine();
         let engine = engine.as_ref()?;
         let res = engine.url_cosmetic_resources(url);
         self.cosmetic_exceptions
@@ -355,7 +382,7 @@ impl Shields {
         if !self.is_enabled_for_tab(tab_id) {
             return None;
         }
-        let engine = self.engine.borrow();
+        let engine = self.engine();
         let engine = engine.as_ref()?;
         let exceptions = self.cosmetic_exceptions.borrow();
         let (generichide, exceptions) = exceptions.get(&tab_id)?;
@@ -414,7 +441,7 @@ mod tests {
 
     fn shields() -> Shields {
         let s = Shields::new(HashSet::new(), Arc::new(AtomicU64::new(0)));
-        *s.engine.borrow_mut() = Some(build_engine(&[
+        s.set_engine(build_engine(&[
             "example.com##.banner-reklama\n##.ad-slot".to_string(),
         ]));
         s.tab_host.borrow_mut().insert(1, "novinky.cz".into());

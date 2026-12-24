@@ -1,6 +1,22 @@
 // Vkládá se do každé stránky (hlavní rám) ještě před jejími skripty.
 // 1) klávesové zkratky prohlížeče fungují i když je fokus ve stránce
 // 2) kosmetické filtry adblocku – sbírá třídy/id prvků a Rust vrátí CSS, které schová reklamy
+// Stránka s tmavým `color-scheme`, ale bez vlastního pozadí: Servo pod ni nakreslí bílou → doplnit
+// tmavé pozadí, jinak by byl světlý text na bílé. Běží jen v enginu Servo.
+(() => {
+  if (!window.__ferroxQ || window.__ferroxCanvas) return;
+  window.__ferroxCanvas = true;
+  const none = (c) => !c || c === 'transparent' || /,\s*0\)$/.test(c);
+  const fix = () => {
+    const root = document.documentElement, cs = root && getComputedStyle(root);
+    if (!cs || !/dark/.test(cs.colorScheme || '')) return;
+    const body = document.body && getComputedStyle(document.body);
+    const empty = (s) => !s || (none(s.backgroundColor) && (!s.backgroundImage || s.backgroundImage === 'none'));
+    if (empty(cs) && empty(body)) root.style.backgroundColor = 'Canvas';
+  };
+  if (document.readyState === 'loading') addEventListener('DOMContentLoaded', fix, { once: true });
+  else fix();
+})();
 // Servo zatím neumí `background-clip: text` (přechodový text) ani `-webkit-text-stroke` (obrysový
 // text) – místo neviditelného textu ukážeme text v barvě obrysu, nebo v první viditelné barvě
 // přechodu (např. nadpis „QUANTUM RACING SERIES“ na qrstv.eu). Běží jen v enginu Servo.
