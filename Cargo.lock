@@ -1741,6 +1741,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "cty"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b365fabc795046672053e29c954733ec3b05e4be654ab130fe8f1f94d7051f35"
+
+[[package]]
 name = "curve25519-dalek"
 version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2678,7 +2684,7 @@ checksum = "b97b65636e5b9ef369943878ac74335ba1c55c1cb6adbf1e2c293c624248d693"
 
 [[package]]
 name = "ferrox"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "adblock",
  "arboard",
@@ -2708,6 +2714,8 @@ dependencies = [
  "serde",
  "serde_json",
  "servo",
+ "servo-embedder-traits",
+ "servo-net",
  "sha2 0.10.9",
  "tao",
  "tokio",
@@ -4910,6 +4918,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
+name = "libmimalloc-sys"
+version = "0.1.49"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
+dependencies = [
+ "cc",
+ "cty",
+]
+
+[[package]]
 name = "libredox"
 version = "0.1.25"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5063,6 +5081,15 @@ checksum = "89550ee9f79e88fef3119de263694973a8adb26c21d75322164fb8c493039fe2"
 dependencies = [
  "portable-atomic",
  "rapidhash",
+]
+
+[[package]]
+name = "mimalloc"
+version = "0.1.52"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
+dependencies = [
+ "libmimalloc-sys",
 ]
 
 [[package]]
@@ -7804,11 +7831,10 @@ dependencies = [
 [[package]]
 name = "servo-allocator"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2da04114f53058c0df1a769beab033eb8e4a2981d23dcd6bade39914f048394e"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "libmimalloc-sys",
+ "mimalloc",
 ]
 
 [[package]]
@@ -8555,8 +8581,6 @@ dependencies = [
 [[package]]
 name = "servo-net"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e4a81cdfd98a2462d0aa61223048c4a33cced3839b14f63034b988c8173456f"
 dependencies = [
  "async-compression",
  "async-recursion",

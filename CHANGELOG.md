@@ -3,6 +3,19 @@
 Nejnovější verze je nahoře. Text pod nadpisem verze se ukáže v Nastavení → Aktualizace
 a jako popis vydání na GitHubu (OndraDuda/ferrox-releases).
 
+## 0.10.0
+- Konec bílého probliknutí: při kliknutí na odkaz, otevření karty i startu zůstane vidět předchozí obsah, dokud nová stránka nemá co ukázat
+- Navštívené weby se načítají z disku: obrázky, styly a skripty se po dalším spuštění Ferroxu nestahují znovu (Servo si je dřív pamatovalo jen do zavření)
+- Nová karta je hotová hned, bez postupného naskakování
+- Ferrox v klidu skoro nezatěžuje procesor: lišta dřív překreslovala neviditelný proužek načítání pořád dokola
+- Připojování dopředu: když píšeš známou adresu nebo najedeš na odkaz, Ferrox se k serveru připojí ještě před kliknutím (jde vypnout v Nastavení → Rychlost)
+- Rychlejší spojení se servery: adresa serveru se zjišťuje jen jednou, IPv4 a IPv6 se zkouší souběžně a malé požadavky nečekají na odeslání
+- Rychlejší start: blokování reklam se připravuje na pozadí a jednotlivé části se spouštějí souběžně
+- Historie a nastavení se ukládají na pozadí, takže pomalý disk už okno nezasekne
+- Windows: YouTube, vyhledávání a další weby v systémovém enginu mají stránku připravenou předem, blokování reklam nezdržuje jejich styly a písma a paměť spravuje rychlejší mimalloc
+- Oprava: weby bez vlastních barev měly v tmavém režimu v Servu skoro bílý text na bílém pozadí a tmavá políčka
+- Nastavení → Rychlost: smazání mezipaměti stránek; vymazání historie teď smaže i ji
+
 ## 0.9.0
 - Lišta záložek pod adresním řádkem (Ctrl+Shift+B): složky se rozbalí přímo v liště, prostřední tlačítko otevře záložku na pozadí
 - Nová stránka Záložky: hledání, přejmenování, složky a pořadí
